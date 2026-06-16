@@ -1,0 +1,1171 @@
+# DWT 小波变换硬件实现算法文档
+
+整理日期：2026-05-29  
+修订日期：2026-06-16  
+目标：给出一个适合 FPGA/ASIC/RTL/HLS 落地的离散小波变换（Discrete Wavelet Transform，DWT）算法说明，重点覆盖算法原理、硬件友好结构、定点设计、流水线、缓存、接口和验证方法。
+
+本次修订重点：
+
+- 明确 5/3 lifting 的整数舍入、算术右移、无损重构前提。
+- 补充奇数宽高时的子带尺寸和 packed 地址偏移规则。
+- 澄清 `LH/HL` 的方向含义，避免行列定义与图像边缘方向混淆。
+- 补充 split 后 `S/D` 序列的边界处理、输出接口握手和定点 9/7 符号舍入注意事项。
+
+## 1. 快速结论
+
+如果目标是尽快做出可综合、可仿真、可扩展到图像处理或信号处理链路的 DWT 硬件模块，建议按下面路线实现：
+
+1. **优先实现 CDF 5/3 lifting DWT**
+   - 全整数运算，只有加法、减法、移位和截断/舍入。
+   - 适合无损压缩、边缘特征提取、图像金字塔、多分辨率分析。
+   - 硬件实现简单，适合作为第一版 RTL。
+
+2. **2D DWT 采用“行变换 + 列变换”的 separable 架构**
+   - 先对每一行做 1D DWT，得到行方向低频/高频。
+   - 再对列方向做 1D DWT，得到四个子带：`LL`、`LH`、`HL`、`HH`。
+   - `LL` 可以继续做下一级分解。
+
+3. **大图像优先采用 line-based 流式架构**
+   - 不建议整帧图像全部缓存后再处理。
+   - 通过行缓冲、列缓冲和小窗口寄存器实现连续输入连续输出。
+   - 适合视频流、相机流、片上 SRAM 有限的 FPGA/ASIC。
+
+4. **高压缩质量版本再实现 CDF 9/7 lifting DWT**
+   - 9/7 是有损图像压缩常用小波，频率特性更好。
+   - 系数为小数，需要定点乘法或常数乘法优化。
+   - 硬件复杂度明显高于 5/3。
+
+5. **边界处理必须在算法规格阶段固定**
+   - 推荐使用 symmetric extension（对称延拓）。
+   - 边界策略会影响输出结果与软件模型是否逐点一致。
+   - RTL、C/Python golden model、测试向量必须使用同一套边界规则。
+   - 对 5/3 lifting，还要明确边界是在原始 `x` 序列上处理，还是在拆分后的 `S/D` 序列上处理；RTL 和 golden model 必须一致。
+
+## 2. DWT 基本概念
+
+DWT 是一种多分辨率分析方法。它把输入信号分解成低频近似分量和高频细节分量：
+
+- **低频分量 `L`**：保留信号的整体趋势、平滑区域、主体能量。
+- **高频分量 `H`**：保留边缘、纹理、突变、噪声等细节信息。
+
+对一维信号，一次 DWT 会把长度为 `N` 的输入分解成两个子序列。按本文采用的偶/奇拆分约定，低频长度为 `ceil(N/2)`，高频长度为 `floor(N/2)`：
+
+```text
+x[0..N-1] -> L[0..ceil(N/2)-1], H[0..floor(N/2)-1]
+```
+
+对二维图像，DWT 利用可分离性质，先做行方向变换，再做列方向变换，得到四个子带：
+
+```text
+输入图像 X
+  |
+  | 行方向 1D DWT
+  v
+行低频 Lr + 行高频 Hr
+  |
+  | 列方向 1D DWT
+  v
+LL, LH, HL, HH
+```
+
+四个子带含义如下：
+
+| 子带 | 行方向 | 列方向 | 含义 |
+|---|---|---|---|
+| `LL` | 低频 | 低频 | 图像近似信息，可继续做下一级分解 |
+| `LH` | 低频 | 高频 | 垂直频率高、常表现为水平边缘细节 |
+| `HL` | 高频 | 低频 | 水平频率高、常表现为垂直边缘细节 |
+| `HH` | 高频 | 高频 | 对角线细节、纹理和噪声 |
+
+注意：不同软件库对 `LH/HL` 的命名可能不同。有的库按“先列后行”命名，有的按“行变换结果 + 列变换结果”命名。本文固定采用 `LH = row low + column high`，`HL = row high + column low`，后续 RTL、内存布局和 golden model 都按这个定义执行。
+
+多级 DWT 通常只对 `LL` 子带继续分解：
+
+```text
+Level 1: X   -> LL1, LH1, HL1, HH1
+Level 2: LL1 -> LL2, LH2, HL2, HH2
+Level 3: LL2 -> LL3, LH3, HL3, HH3
+```
+
+## 3. 直接滤波器组形式
+
+传统 DWT 可以看成低通滤波器、高通滤波器和 2 倍抽取的组合。
+
+一维分析变换公式为：
+
+```text
+L[k] = sum_n h[n - 2k] * x[n]
+H[k] = sum_n g[n - 2k] * x[n]
+```
+
+其中：
+
+- `x[n]` 是输入信号。
+- `h[n]` 是分析低通滤波器。
+- `g[n]` 是分析高通滤波器。
+- `L[k]` 是低频输出。
+- `H[k]` 是高频输出。
+- `2k` 表示输出只保留一半采样点，即 2 倍抽取。
+
+这种结构直观，但硬件上存在几个问题：
+
+- 滤波器需要乘法器，尤其是 9/7、Daubechies 类小波。
+- 低通和高通分支各有一套滤波器，资源重复。
+- 边界处理和抽取控制容易让数据流变复杂。
+- 多级 2D DWT 需要大量中间缓存。
+
+因此工程上更常用 **lifting scheme** 来实现 DWT。
+
+## 4. Lifting Scheme 原理
+
+Lifting scheme 将 DWT 拆成若干个局部预测和更新步骤。它的核心思想是：
+
+1. 把输入样本按偶数位置和奇数位置拆开。
+2. 用偶数样本预测奇数样本，预测误差作为高频分量。
+3. 用高频误差更新偶数样本，得到低频分量。
+
+一维输入拆分为：
+
+```text
+even[k] = x[2k]
+odd[k]  = x[2k + 1]
+```
+
+predict 阶段：
+
+```text
+high[k] = odd[k] - P(even neighbors)
+```
+
+update 阶段：
+
+```text
+low[k] = even[k] + U(high neighbors)
+```
+
+硬件优点：
+
+- 运算局部，只需要相邻样本。
+- 可天然流水线。
+- 5/3 小波只用加减移位。
+- 原位计算能力强，中间缓存少。
+- 正变换和逆变换结构高度相似。
+
+## 5. 推荐第一版：CDF 5/3 Lifting DWT
+
+CDF 5/3 小波常用于无损图像压缩，也非常适合硬件入门实现。它是整数到整数变换，可以避免浮点运算。
+
+### 5.1 正变换公式
+
+设：
+
+```text
+s[k] = x[2k]      // even sample
+d[k] = x[2k + 1]  // odd sample
+```
+
+预测高频：
+
+```text
+d[k] = d[k] - floor((s[k] + s[k + 1]) / 2)
+```
+
+更新低频：
+
+```text
+s[k] = s[k] + floor((d[k - 1] + d[k] + 2) / 4)
+```
+
+输出：
+
+```text
+L[k] = s[k]
+H[k] = d[k]
+```
+
+硬件表达为：
+
+```text
+predict_avg = (s[k] + s[k+1]) >>> 1
+H[k]        = d[k] - predict_avg
+
+update_avg  = (H[k-1] + H[k] + 2) >>> 2
+L[k]        = s[k] + update_avg
+```
+
+其中 `>>>` 表示算术右移。`+2` 用于实现整数舍入。
+
+实现约定：
+
+- `len(s) = ceil(N/2)`，`len(d) = floor(N/2)`。
+- `>>> 1` 和 `>>> 2` 必须等价于对有符号整数做 floor division by 2/4。SystemVerilog 中只有左操作数为 signed 时 `>>>` 才按算术右移工作，建议显式使用 `$signed(...) >>> shift`。
+- 这里的 `+2` 是 CDF 5/3 标准整数更新步骤中的偏置项，不应替换成通用的四舍五入宏，除非正反变换和 golden model 同步修改。
+
+### 5.2 逆变换公式
+
+逆变换按相反顺序执行：
+
+```text
+s[k] = s[k] - floor((d[k - 1] + d[k] + 2) / 4)
+d[k] = d[k] + floor((s[k] + s[k + 1]) / 2)
+```
+
+再交织恢复：
+
+```text
+x[2k]     = s[k]
+x[2k + 1] = d[k]
+```
+
+只要正变换、逆变换使用完全一致的舍入和边界规则，并且中间结果没有被截断、饱和或错误符号扩展，就可以做到无损重构。若在 DWT 输出后为了系统接口截位或 saturate，再进入 IDWT 时通常不能保证逐点无损。
+
+### 5.3 5/3 的硬件资源特征
+
+| 运算 | 资源 |
+|---|---|
+| `s[k] + s[k+1]` | 加法器 |
+| `/2` | 算术右移 1 位 |
+| `d[k] - avg` | 减法器 |
+| `d[k-1] + d[k] + 2` | 加法器 |
+| `/4` | 算术右移 2 位 |
+| `s[k] + avg` | 加法器 |
+
+不需要通用乘法器，不占用 FPGA DSP slice，适合高并行、低功耗实现。
+
+## 6. 高质量版本：CDF 9/7 Lifting DWT
+
+CDF 9/7 小波常用于有损图像压缩，频域特性优于 5/3，但需要小数系数。
+
+### 6.1 正变换结构
+
+9/7 lifting 一般包含两组 predict、两组 update 和一个 scale 步骤：
+
+```text
+d[k] = d[k] + alpha * (s[k] + s[k + 1])
+s[k] = s[k] + beta  * (d[k - 1] + d[k])
+d[k] = d[k] + gamma * (s[k] + s[k + 1])
+s[k] = s[k] + delta * (d[k - 1] + d[k])
+
+L[k] = K  * s[k]
+H[k] = K' * d[k]
+```
+
+常用系数近似为：
+
+```text
+alpha = -1.586134342
+beta  = -0.05298011854
+gamma =  0.8829110762
+delta =  0.4435068522
+K     =  1.149604398
+K'    =  1 / K
+```
+
+### 6.2 定点实现建议
+
+9/7 不建议使用浮点 RTL。推荐将系数量化为定点常数：
+
+```text
+coef_fixed = round(coef_float * 2^COEF_FRAC)
+```
+
+乘法结果再右移：
+
+```text
+y = (x * coef_fixed + rounding) >>> COEF_FRAC
+```
+
+上式只适合作为概念表达。若乘法结果可能为负，必须定义有符号舍入规则。例如使用 floor 型算术右移时，round-to-nearest 可以采用符号相关偏置：
+
+```text
+prod = x * coef_fixed
+if prod >= 0:
+    y = (prod + 2^(COEF_FRAC-1)) >>> COEF_FRAC
+else:
+    y = (prod + 2^(COEF_FRAC-1) - 1) >>> COEF_FRAC
+```
+
+也可以选择 toward-zero 或 convergent rounding，但 RTL、软件模型和误差评估必须使用同一规则。
+
+常见配置：
+
+| 配置 | 建议值 |
+|---|---:|
+| 输入像素位宽 | 8, 10, 12, 16 bit |
+| 内部数据位宽 | 输入位宽 + 4 到 8 bit |
+| 系数小数位 | 12 到 16 bit |
+| 舍入方式 | round-to-nearest 或 toward-zero，需固定 |
+| 溢出策略 | 中间级优先扩大位宽，最终输出按系统要求 saturate 或截断 |
+
+### 6.3 9/7 硬件代价
+
+与 5/3 相比，9/7 需要：
+
+- 多个常数乘法器。
+- 更深流水线。
+- 更多中间寄存器。
+- 更严格的定点误差分析。
+- 正反变换之间更小心的缩放匹配。
+
+如果项目目标是“先把硬件跑通”，建议先完成 5/3，再扩展 9/7。
+
+## 7. 一维 DWT 硬件架构
+
+### 7.1 模块划分
+
+一维 5/3 DWT 可以拆成以下模块：
+
+```text
+input stream
+  |
+  v
+sample splitter
+  |-------- even path --------|
+  |                           |
+  |-------- odd path ---------|
+              |
+              v
+predict stage
+              |
+              v
+update stage
+              |
+              v
+output packer
+  |
+  v
+L stream + H stream
+```
+
+建议 RTL 模块：
+
+| 模块 | 功能 |
+|---|---|
+| `dwt_input_ctrl` | 接收输入流，统计样本位置、行列坐标、valid/ready |
+| `even_odd_split` | 将偶数样本和奇数样本分流 |
+| `boundary_ext` | 边界样本延拓 |
+| `predict_53` | 根据相邻偶数样本生成高频 `H` |
+| `update_53` | 根据相邻高频样本更新低频 `L` |
+| `dwt_output_ctrl` | 输出 `L/H`，维护子带地址或流式顺序 |
+
+### 7.2 5/3 一维流水线
+
+一维 5/3 的数据依赖为：
+
+```text
+H[k] depends on s[k], s[k+1], d[k]
+L[k] depends on s[k], H[k-1], H[k]
+```
+
+这意味着硬件至少需要：
+
+- 当前偶数样本 `s[k]`
+- 下一偶数样本 `s[k+1]`
+- 当前奇数样本 `d[k]`
+- 上一个高频样本 `H[k-1]`
+
+典型流水线：
+
+```text
+Stage 0: input register
+Stage 1: even/odd split and delay alignment
+Stage 2: predict sum = s[k] + s[k+1]
+Stage 3: H[k] = d[k] - (predict sum >>> 1)
+Stage 4: update sum = H[k-1] + H[k] + 2
+Stage 5: L[k] = s[k] + (update sum >>> 2)
+Stage 6: output register
+```
+
+流水线实现要点：
+
+- `H[k]` 需要看到 `s[k+1]`，所以行方向流式实现至少需要一个偶样本 look-ahead；行尾要通过边界样本 flush 出最后一个 `H`。
+- `L[k]` 依赖 `H[k-1]` 和 `H[k]`，不能在 `H[k]` 生成前输出；`s[k]` 必须延迟到 update 阶段与对应的 `H` 对齐。
+- `valid`、`last/eol`、坐标计数和边界状态都要随数据路径打拍，不能只延迟 `data`。
+
+### 7.3 输出顺序
+
+常见输出有两种方式。
+
+方式 A：分离输出端口：
+
+```text
+L_valid, L_data
+H_valid, H_data
+```
+
+优点是后级可以分别处理低频和高频，适合流式系统。
+
+方式 B：单端口 packed 输出：
+
+```text
+L[0], L[1], ..., L[ceil(N/2)-1], H[0], H[1], ..., H[floor(N/2)-1]
+```
+
+优点是接近软件和图像压缩中常见的子带内存布局，适合写 SRAM/DDR。
+
+硬件实现初期建议使用分离输出端口，验证简单；系统集成时再增加 packed writer。
+
+## 8. 二维 DWT 硬件架构
+
+### 8.1 行列分离方案
+
+2D DWT 的标准流程：
+
+```text
+原始图像
+  |
+  | 每一行做 1D DWT
+  v
+行变换中间结果: Lr, Hr
+  |
+  | 对 Lr 和 Hr 的每一列分别做 1D DWT
+  v
+LL, LH, HL, HH
+```
+
+对应关系：
+
+```text
+LL = row low  -> column low
+LH = row low  -> column high
+HL = row high -> column low
+HH = row high -> column high
+```
+
+这里的 row/column 指变换方向，不直接等同于图像中“水平线/垂直线”的视觉方向。若要和 OpenCV、MATLAB、PyWavelets 等库对齐，需要先确认该库的子带命名顺序，再决定是否在软件适配层交换 `LH/HL`。
+
+### 8.2 Frame-based 架构
+
+Frame-based 架构把整帧或中间结果存入 SRAM/DDR，再分阶段处理。
+
+```text
+input frame -> row DWT -> intermediate memory -> column DWT -> output memory
+```
+
+优点：
+
+- 控制简单。
+- 容易支持多级分解。
+- 便于与软件模型对齐。
+
+缺点：
+
+- 需要较大存储。
+- DDR 读写带宽压力大。
+- 延迟高，不适合严格实时低延迟链路。
+
+适合：
+
+- 低帧率图像处理。
+- FPGA 原型验证。
+- 先快速完成可工作的系统。
+
+### 8.3 Line-based 流式架构
+
+Line-based 架构边输入边处理，不等待整帧缓存。
+
+```text
+pixel stream
+  |
+  v
+row 1D DWT
+  |
+  v
+line buffers for column DWT
+  |
+  v
+column 1D DWT
+  |
+  v
+subband streams
+```
+
+优点：
+
+- 存储需求远低于整帧缓存。
+- 可以连续处理视频流。
+- 延迟以行数为单位，而不是整帧。
+
+缺点：
+
+- 控制复杂。
+- 边界延拓更难。
+- 多级分解需要更复杂的调度。
+
+适合：
+
+- 相机实时处理。
+- 视频压缩前端。
+- FPGA 片上缓存有限的场景。
+
+## 9. 2D DWT 存储与地址规划
+
+假设输入图像尺寸为 `W x H`，一级 DWT 后子带尺寸为：
+
+```text
+LL: ceil(W/2) x ceil(H/2)
+LH: ceil(W/2) x floor(H/2)
+HL: floor(W/2) x ceil(H/2)
+HH: floor(W/2) x floor(H/2)
+```
+
+如果 `W` 和 `H` 都是偶数，四个子带尺寸相同：
+
+```text
+LL, LH, HL, HH: W/2 x H/2
+```
+
+常见 packed 内存布局：
+
+```text
++----------------+----------------+
+| LL             | HL             |
+|                |                |
++----------------+----------------+
+| LH             | HH             |
+|                |                |
++----------------+----------------+
+```
+
+坐标映射：
+
+```text
+W_L = ceil(W/2)
+W_H = floor(W/2)
+H_L = ceil(H/2)
+H_H = floor(H/2)
+
+LL(x, y) -> out[x,       y]        // 0 <= x < W_L, 0 <= y < H_L
+HL(x, y) -> out[x+W_L,   y]        // 0 <= x < W_H, 0 <= y < H_L
+LH(x, y) -> out[x,     y+H_L]      // 0 <= x < W_L, 0 <= y < H_H
+HH(x, y) -> out[x+W_L, y+H_L]      // 0 <= x < W_H, 0 <= y < H_H
+```
+
+当 `W` 和 `H` 都为偶数时，上式退化为常见的 `W/2`、`H/2` 偏移；当宽高为奇数时，右侧和下侧子带必须从 `ceil` 尺寸后开始，否则会发生一列或一行地址重叠。
+
+如果采用流式多端口输出，可以不立即 packed，而是输出：
+
+```text
+ll_valid, ll_data
+lh_valid, lh_data
+hl_valid, hl_data
+hh_valid, hh_data
+```
+
+后续由 DMA 或 memory writer 负责写入目标布局。
+
+## 10. 边界处理
+
+DWT 需要访问相邻样本。例如 5/3 的 `H[k]` 需要 `s[k]` 和 `s[k+1]`，当 `k` 到达末尾时会越界。
+
+常见边界策略：
+
+| 策略 | 说明 | 硬件复杂度 | 推荐程度 |
+|---|---|---:|---:|
+| zero padding | 越界补 0 | 低 | 低 |
+| repeat edge | 重复边界样本 | 低 | 中 |
+| symmetric extension | 对称延拓 | 中 | 高 |
+| periodic extension | 周期延拓 | 中 | 中 |
+
+推荐 symmetric extension：
+
+```text
+x[-1]   = x[0]
+x[-2]   = x[1]
+x[N]    = x[N-1]
+x[N+1]  = x[N-2]
+```
+
+对 5/3 lifting，硬件数据通路通常已经拆成偶序列 `S` 和奇序列 `D`。此时要把边界规则落到 `S/D` 上，而不是只在原始 `x` 上口头说明。本文推荐对本级 lifting 需要访问的越界点使用边界样本重复：
+
+```text
+S[-1]      = S[0]
+S[len(S)]  = S[len(S)-1]
+D[-1]      = D[0]
+D[len(D)]  = D[len(D)-1]
+```
+
+这与 5/3 相邻访问在 symmetric extension 下的端点行为一致，也最容易在 RTL 中实现。若项目希望严格复现某个软件库的 extension 模式，需要用该库生成短序列测试向量，例如 `N=1,2,3,4,5`，逐点锁定边界输出。
+
+边界实现建议：
+
+- 在 `boundary_ext` 模块中集中处理，不要散落在 predict/update 逻辑里。
+- 行方向和列方向使用相同策略。
+- 软件 golden model 必须与 RTL 完全一致。
+- 对奇数长度输入单独写测试用例。
+
+## 11. 定点位宽设计
+
+### 11.1 5/3 位宽
+
+设输入为有符号或无符号 `B` bit。硬件内部建议扩展位宽：
+
+```text
+IN_W      = B
+WORK_W    = B + 2 或 B + 3
+OUTPUT_W  = WORK_W 或按系统要求截断
+```
+
+原因：
+
+- 高频 `H` 是奇数样本减预测值，可能比原输入多 1 bit。
+- 低频 `L` 是偶数样本加高频更新值，也可能增长。
+- 多级 DWT 会继续放大动态范围。
+
+经验建议：
+
+| 输入类型 | 输入位宽 | 单级内部位宽 | 三级内部位宽 |
+|---|---:|---:|---:|
+| 8-bit unsigned image | 8 | 11 或 12 | 14 到 16 |
+| 10-bit sensor | 10 | 13 或 14 | 16 到 18 |
+| 12-bit sensor | 12 | 15 或 16 | 18 到 20 |
+| 16-bit signal | 16 | 19 或 20 | 22 到 24 |
+
+### 11.2 有符号处理
+
+即使输入图像是无符号像素，DWT 高频子带也可能为负数。因此内部和输出建议使用有符号二补码。
+
+输入预处理：
+
+```text
+signed_x = zero_extend(unsigned_x)
+```
+
+也可以先做中心化：
+
+```text
+signed_x = unsigned_x - 2^(B-1)
+```
+
+但中心化会改变数值范围和重构流程。第一版建议不中心化，只把无符号像素零扩展到更宽的 signed 工作位宽。不要把 8-bit/10-bit 像素按原位宽 sign-extend，否则大于半幅值的像素会被错误解释为负数。
+
+### 11.3 舍入与截断
+
+5/3 推荐使用公式中固定的整数舍入：
+
+```text
+predict: (s[k] + s[k+1]) >>> 1
+update : (H[k-1] + H[k] + 2) >>> 2
+```
+
+在 Verilog/SystemVerilog 里，`/ 2`、`/ 4` 对负数的舍入方向可能与 `>>>` 表达的 floor right shift 不一致；golden model 里也不要混用 C 语言的整数除法和 Python 的 `//` 而不加说明。建议在软件模型中写独立函数，例如 `floor_div_pow2(value, shift)`，并用短向量覆盖负数输入。
+
+9/7 推荐在每个常数乘法后进行明确舍入：
+
+```text
+prod = x * coef_fixed
+y = signed_round_shift(prod, COEF_FRAC)
+```
+
+所有舍入规则都应写入参数说明，避免软件模型、RTL 和后处理结果不一致。
+
+## 12. 控制接口建议
+
+### 12.1 流式输入接口
+
+推荐使用 ready/valid 风格：
+
+```text
+input  clk
+input  rst_n
+
+input  in_valid
+output in_ready
+input  [IN_W-1:0] in_data
+input  in_sof        // start of frame
+input  in_eol        // end of line
+input  in_eof        // end of frame
+```
+
+其中：
+
+- `in_sof` 标记一帧开始。
+- `in_eol` 标记一行结束。
+- `in_eof` 标记一帧结束。
+- `in_ready` 用于反压。
+
+如果系统吞吐固定，也可以省略 `ready`，但验证和集成会不够灵活。
+
+### 12.2 输出接口
+
+四子带分离输出建议使用独立 valid/ready，避免假设四个子带一定同拍成组输出：
+
+```text
+output ll_valid
+input  ll_ready
+output signed [OUT_W-1:0] ll_data
+
+output lh_valid
+input  lh_ready
+output signed [OUT_W-1:0] lh_data
+
+output hl_valid
+input  hl_ready
+output signed [OUT_W-1:0] hl_data
+
+output hh_valid
+input  hh_ready
+output signed [OUT_W-1:0] hh_data
+```
+
+或者使用单数据流加子带标记：
+
+```text
+output out_valid
+input  out_ready
+output signed [OUT_W-1:0] out_data
+output [1:0] out_band
+```
+
+`out_band` 编码建议：
+
+```text
+00: LL
+01: LH
+10: HL
+11: HH
+```
+
+如果系统希望四个子带以同一个 `out_valid` 同拍输出，需要在规格中额外约定输出调度：只有当 `LL/LH/HL/HH` 坐标都有效且可配对时才允许 group valid。奇数宽高、多级 DWT 或 line-based 架构下，这个假设通常会增加控制复杂度。
+
+### 12.3 配置寄存器
+
+建议提供以下配置：
+
+| 寄存器 | 说明 |
+|---|---|
+| `cfg_width` | 图像宽度或一维信号长度 |
+| `cfg_height` | 图像高度，1D 模式可设为 1 |
+| `cfg_levels` | 分解级数 |
+| `cfg_mode` | 1D / 2D |
+| `cfg_wavelet` | 5/3 / 9/7 |
+| `cfg_boundary` | 边界处理方式 |
+| `cfg_start` | 启动 |
+| `status_busy` | 忙状态 |
+| `status_done` | 完成状态 |
+| `status_error` | 配置非法或流错误 |
+
+## 13. 多级 DWT 调度
+
+多级 2D DWT 只对上一级 `LL` 继续分解。因此第 `level` 级处理的尺寸为：
+
+```text
+W_level = ceil(W / 2^(level - 1))
+H_level = ceil(H / 2^(level - 1))
+```
+
+三级分解示意：
+
+```text
+Level 1 processes W x H
+Level 2 processes ceil(W/2) x ceil(H/2)
+Level 3 processes ceil(W/4) x ceil(H/4)
+```
+
+每一级的高频子带尺寸仍按本级输入尺寸分别取 `ceil/floor`。例如某一级输入为 `Wl x Hl`，则 `LL` 尺寸为 `ceil(Wl/2) x ceil(Hl/2)`，`HH` 尺寸为 `floor(Wl/2) x floor(Hl/2)`。
+
+Frame-based 多级调度：
+
+```text
+for level in 0..LEVELS-1:
+    read current LL region
+    row DWT
+    column DWT
+    write four subbands back to memory
+    next input region = new LL
+```
+
+Line-based 多级调度更复杂。推荐先完成一级 line-based，或者先使用 frame-based 做多级版本，再逐步优化缓存。
+
+## 14. 参考 RTL 数据通路
+
+### 14.1 1D 5/3 正变换伪代码
+
+```text
+function floor_div_pow2(value, shift):
+    return floor(value / 2^shift)
+
+function edge(seq, k):
+    if k < 0:
+        return seq[0]
+    if k >= len(seq):
+        return seq[len(seq)-1]
+    return seq[k]
+
+function dwt53_forward_1d(x):
+    N = length(x)
+    S = even samples x[0], x[2], x[4], ...
+    D = odd  samples x[1], x[3], x[5], ...
+
+    if len(D) == 0:
+        return S, D
+
+    for k in 0..len(D)-1:
+        s0 = S[k]
+        s1 = edge(S, k+1)
+        D[k] = D[k] - floor_div_pow2(s0 + s1, 1)
+
+    for k in 0..len(S)-1:
+        d0 = edge(D, k-1)
+        d1 = edge(D, k)
+        S[k] = S[k] + floor_div_pow2(d0 + d1 + 2, 2)
+
+    return S, D
+```
+
+### 14.2 1D 5/3 逆变换伪代码
+
+```text
+function dwt53_inverse_1d(S, D):
+    if len(D) == 0:
+        return interleave S and D
+
+    for k in 0..len(S)-1:
+        d0 = edge(D, k-1)
+        d1 = edge(D, k)
+        S[k] = S[k] - floor_div_pow2(d0 + d1 + 2, 2)
+
+    for k in 0..len(D)-1:
+        s0 = S[k]
+        s1 = edge(S, k+1)
+        D[k] = D[k] + floor_div_pow2(s0 + s1, 1)
+
+    return interleave S and D
+```
+
+逆变换必须先撤销 update，再撤销 predict；顺序反过来会破坏无损重构。
+
+### 14.3 2D 5/3 正变换伪代码
+
+```text
+function dwt53_forward_2d(image):
+    H = image height
+    W = image width
+
+    for y in 0..H-1:
+        row_L[y], row_H[y] = dwt53_forward_1d(image[y])
+
+    for x in 0..ceil(W/2)-1:
+        LL[:, x], LH[:, x] = dwt53_forward_1d(row_L[:, x])
+
+    for x in 0..floor(W/2)-1:
+        HL[:, x], HH[:, x] = dwt53_forward_1d(row_H[:, x])
+
+    return LL, LH, HL, HH
+```
+
+### 14.4 RTL 模块层次建议
+
+```text
+dwt_top
+  |
+  +-- cfg_regs
+  +-- stream_ctrl
+  +-- dwt_1d_row
+  |     +-- boundary_ext_row
+  |     +-- even_odd_split
+  |     +-- predict_53
+  |     +-- update_53
+  |
+  +-- transpose_or_line_buffer
+  |
+  +-- dwt_1d_col
+  |     +-- boundary_ext_col
+  |     +-- predict_53
+  |     +-- update_53
+  |
+  +-- subband_writer
+  +-- status_ctrl
+```
+
+## 15. 性能估算
+
+### 15.1 吞吐
+
+如果 1D pipeline 达到一拍一个输入样本：
+
+```text
+throughput = 1 sample / cycle
+```
+
+对于 `W x H` 图像，一级 2D DWT 至少需要处理：
+
+```text
+row pass    : W * H samples
+column pass : W * H samples
+```
+
+理论周期数约为：
+
+```text
+cycles ≈ 2 * W * H + pipeline_flush + boundary_overhead
+```
+
+如果行列变换可以通过 line-based 架构重叠，实际延迟可以低于完整两遍处理，但控制复杂度更高。
+
+### 15.2 存储
+
+Frame-based 一级 2D DWT 需要：
+
+```text
+input frame memory        : W * H * IN_W
+intermediate row memory   : W * H * WORK_W
+output frame memory       : W * H * OUT_W
+```
+
+若使用 in-place 或 ping-pong buffer，可以减少物理存储，但地址读写冲突、列访问 stride 和多级 `LL` 区域覆盖会更复杂。第一版为了验证清晰，建议先使用独立 intermediate/output 区域。
+
+Line-based 主要需要若干行缓冲：
+
+```text
+line_buffer ≈ number_of_required_lines * ceil(W/2) * WORK_W
+```
+
+对 5/3 lifting，列方向更新需要相邻高频行，因此行缓冲数量通常与 predict/update pipeline 和边界策略有关。工程上可以先按 4 到 6 行工作缓存估算。
+
+### 15.3 资源
+
+5/3 一级 1D pipeline 大致资源：
+
+| 资源 | 数量级 |
+|---|---|
+| 加法器/减法器 | 4 到 8 个 |
+| 移位器 | 固定右移，通常为连线 |
+| 乘法器/DSP | 0 |
+| 寄存器 | 与流水级、位宽、窗口缓存相关 |
+| SRAM/BRAM | 2D 列处理需要行缓冲 |
+
+9/7 一级 1D pipeline 大致资源：
+
+| 资源 | 数量级 |
+|---|---|
+| 常数乘法器 | 4 到 6 个 |
+| 加法器/减法器 | 8 到 16 个 |
+| DSP | 取决于乘法器是否用 DSP 或移位加法 |
+| 寄存器 | 高于 5/3 |
+| SRAM/BRAM | 与 5/3 类似，但位宽更大 |
+
+## 16. 验证方案
+
+### 16.1 Golden Model
+
+建议先写 Python 或 MATLAB golden model，固定：
+
+- 输入位宽。
+- 内部位宽。
+- 边界策略。
+- 舍入规则。
+- 输出子带顺序。
+- 多级分解顺序。
+- 奇数宽高时的 `ceil/floor` 尺寸和 packed offset。
+- 是否允许中间结果 wrap、saturate 或继续扩位。
+
+RTL 输出必须逐点对比 golden model。
+
+### 16.2 测试向量
+
+建议覆盖：
+
+| 用例 | 目的 |
+|---|---|
+| 全 0 输入 | 检查复位、边界、无假输出 |
+| 常数输入 | 高频子带应接近 0 或符合整数边界结果 |
+| 递增 ramp | 检查 predict/update 方向 |
+| 单点 impulse | 检查滤波响应和边界 |
+| 棋盘格 | 高频能量明显，检查 `HH` |
+| 随机输入 | 压力测试逐点一致性 |
+| 奇数宽度/高度 | 检查边界和子带尺寸 |
+| 极短长度 `N=1/2/3` | 检查空 `D`、端点重复和 flush |
+| 最大/最小值 | 检查溢出和饱和 |
+| 多帧连续输入 | 检查帧间状态清零 |
+
+### 16.3 5/3 无损重构验证
+
+如果实现了逆变换，必须做：
+
+```text
+reconstructed = idwt53(dwt53(input))
+assert reconstructed == input
+```
+
+需要逐点完全一致。若不一致，优先检查：
+
+- predict/update 顺序。
+- `+2` 舍入项是否一致。
+- 算术右移是否正确处理负数。
+- 边界延拓是否正反变换一致。
+- 输出子带拼接顺序是否错误。
+
+### 16.4 9/7 误差验证
+
+9/7 是定点近似，通常不能逐点无损。建议统计：
+
+```text
+max_abs_error
+mean_abs_error
+PSNR
+SSIM
+子带能量分布
+```
+
+并比较不同 `COEF_FRAC`、`WORK_W` 和舍入策略下的结果。
+
+## 17. 常见错误
+
+1. **把 `LH` 和 `HL` 定义混淆**
+   - 必须在文档和代码中固定含义。
+   - 本文定义 `LH = row low + column high`，`HL = row high + column low`。
+   - 如果对接外部库，先用 impulse 或简单边缘图确认该库的命名方向。
+
+2. **右移负数时使用逻辑右移**
+   - DWT 高频可能为负。
+   - 必须使用算术右移。
+
+3. **边界样本和软件模型不一致**
+   - 这是 RTL 与 golden model 不匹配最常见原因。
+
+4. **没有为多级 DWT 扩展位宽**
+   - 多级分解会增加动态范围。
+   - 位宽不足会导致溢出或重构失败。
+
+5. **valid 信号没有跟随流水线对齐**
+   - predict/update 引入多级延迟。
+   - `valid`、`sof`、`eol`、`eof` 都要一起打拍延迟。
+
+6. **奇数长度处理不完整**
+   - 图像宽度和高度不一定都是偶数。
+   - `ceil/floor` 的子带尺寸要在规格中写清楚。
+
+7. **行列变换中间结果转置处理错误**
+   - Frame-based 架构常需要按列读取中间数据。
+   - 地址生成器必须单独验证。
+
+8. **把无符号输入错误 sign-extend**
+   - 原始像素应先 zero-extend 到 signed 工作位宽。
+   - 高频子带为负不代表输入像素也按原位宽有符号解释。
+
+9. **奇数尺寸 packed 偏移仍使用 `W/2`、`H/2`**
+   - packed 右半区偏移应使用 `ceil(W/2)`。
+   - packed 下半区偏移应使用 `ceil(H/2)`。
+
+10. **9/7 负数乘法结果舍入规则不明确**
+    - 简单加正偏置再右移会改变负数的舍入方向。
+    - 必须在规格中固定 signed rounding 策略并同步 RTL/golden model。
+
+11. **把四子带强行同拍输出**
+    - line-based 或奇数尺寸场景下，四个子带不一定天然同拍对齐。
+    - 更稳妥的是独立子带流或带 `out_band` 的单流输出。
+
+## 18. 推荐实现里程碑
+
+### Milestone 1：一维 5/3 DWT
+
+目标：
+
+- 支持固定长度一维输入。
+- 输出 `L/H` 两路数据。
+- 与 Python golden model 逐点一致。
+
+验收：
+
+```text
+random input -> RTL DWT == golden DWT
+```
+
+### Milestone 2：一维 5/3 IDWT
+
+目标：
+
+- 实现逆变换。
+- 完成无损重构。
+
+验收：
+
+```text
+IDWT(DWT(x)) == x
+```
+
+### Milestone 3：二维 Frame-based 5/3 DWT
+
+目标：
+
+- 支持 `W x H` 图像。
+- 行变换和列变换分阶段完成。
+- 输出 `LL/LH/HL/HH`。
+
+验收：
+
+```text
+RTL subbands == golden subbands
+```
+
+### Milestone 4：二维 Line-based 5/3 DWT
+
+目标：
+
+- 减少整帧缓存。
+- 支持连续像素流。
+- 支持 ready/valid 反压。
+
+验收：
+
+```text
+连续多帧输入无丢样
+输出与 frame-based golden model 一致
+```
+
+### Milestone 5：9/7 DWT 扩展
+
+目标：
+
+- 增加定点常数乘法。
+- 支持有损压缩质量分析。
+
+验收：
+
+```text
+PSNR/误差统计达到系统指标
+资源和时序满足目标平台
+```
+
+## 19. 建议参数默认值
+
+第一版可采用：
+
+| 参数 | 默认值 |
+|---|---:|
+| 小波类型 | CDF 5/3 |
+| 模式 | 2D DWT |
+| 分解级数 | 1 |
+| 输入位宽 | 8 bit |
+| 内部位宽 | 12 bit |
+| 输出位宽 | 12 bit |
+| 边界策略 | symmetric extension |
+| 输出方式 | 四子带独立流或带 `out_band` 的单流 |
+| 架构 | frame-based 起步，line-based 优化 |
+| 接口 | ready/valid |
+
+如果目标平台是 FPGA，第一版应避免复杂 DDR 调度，可以先使用片上 BRAM 或小尺寸图像做验证，例如：
+
+```text
+64 x 64
+128 x 128
+256 x 256
+```
+
+## 20. 总结
+
+DWT 的硬件实现关键不在数学公式本身，而在数据流、缓存、边界和定点规则。工程上建议先实现 CDF 5/3 lifting，因为它不需要乘法器，资源小，容易做到逐点无损重构。完成一维正反变换后，再扩展到二维行列分离结构，最后根据实时性和存储预算选择 frame-based 或 line-based 架构。
+
+推荐最终实现路径：
+
+```text
+1D 5/3 DWT
+  -> 1D 5/3 IDWT
+  -> 2D frame-based 5/3 DWT
+  -> 2D line-based 5/3 DWT
+  -> multi-level DWT
+  -> optional 9/7 fixed-point DWT
+```
+
+只要边界策略、舍入规则和子带顺序在规格阶段固定，DWT 是一个非常适合作为硬件算法项目的模块：计算规则清晰、流水线友好、结果可视化明显，也能自然扩展到图像压缩、去噪、边缘检测和 AI 前处理链路。

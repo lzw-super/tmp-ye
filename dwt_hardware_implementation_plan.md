@@ -1,0 +1,562 @@
+# DWT 硬件设计实现文档
+
+整理日期：2026-06-16  
+关联文档：[dwt_hardware_algorithm_document.md](dwt_hardware_algorithm_document.md)  
+目标：在正式硬件化设计前，先完成软件算法功能验证，再按可综合 RTL 的方式实现 CDF 5/3 2D DWT，并通过 VCS 前端仿真和 Design Compiler + Nangate45 工艺库完成前端综合检查。
+
+## 1. 实现范围
+
+第一版只实现工程闭环所需的最小硬件版本：
+
+- 小波类型：CDF 5/3 lifting。
+- 处理模式：一级 2D DWT。
+- 数据流：先采用 frame-based 结构，行变换和列变换分阶段完成。
+- 输入数据：默认 8-bit unsigned image，内部扩展为 signed 工作位宽。
+- 输出数据：`LL/LH/HL/HH` 四个子带，使用 signed 工作位宽保存。
+- 边界策略：与算法文档一致，采用 symmetric extension 在拆分后的 `S/D` 序列上表现为端点重复。
+- 验证目标：RTL 输出逐点等于软件 golden model。
+- 综合目标：只做 DC 前端综合，不做布局布线、STA signoff、功耗 signoff、DFT、形式验证和后仿。
+
+本版本不包含：
+
+- CDF 9/7 定点乘法版本。
+- 多级 DWT。
+- line-based 流式低缓存架构。
+- AXI/DDR/DMA 系统集成。
+- SRAM compiler 宏单元实例化。
+
+这些内容可以在一级 frame-based 5/3 版本通过后再扩展。
+
+## 2. 推荐工程目录
+
+建议后续按如下目录组织代码和报告：
+
+```text
+.
+├── docs/
+│   ├── dwt_hardware_algorithm_document.md
+│   └── dwt_hardware_implementation_plan.md
+├── sw/
+│   ├── dwt53_model.py
+│   ├── gen_vectors.py
+│   └── vectors/
+├── rtl/
+│   ├── dwt_pkg.sv
+│   ├── dwt_top.sv
+│   ├── dwt_1d_53.sv
+│   ├── dwt_2d_frame.sv
+│   ├── dwt_frame_mem.sv
+│   └── dwt_subband_writer.sv
+├── tb/
+│   ├── tb_dwt_1d_53.sv
+│   ├── tb_dwt_2d_frame.sv
+│   └── file_io_utils.sv
+├── sim/
+│   ├── filelist.f
+│   └── Makefile
+└── syn/
+    ├── dc/
+    │   ├── run_dc.tcl
+    │   └── constraints.sdc
+    └── reports/
+```
+
+如果项目暂时只需要文档和实验脚本，也可以先不创建完整目录；但文件清单应按这个结构规划，避免后续 RTL、testbench、综合脚本混在同一层。
+
+## 3. 总体开发流程
+
+```text
+算法文档确认
+  -> Python golden model
+  -> 软件随机/定向测试
+  -> 生成 RTL 输入/期望输出向量
+  -> 1D 5/3 RTL
+  -> 1D VCS 自检
+  -> 2D frame-based RTL
+  -> 2D VCS 自检
+  -> DC + Nangate45 前端综合
+  -> 汇总面积、时序、资源和问题清单
+```
+
+每一阶段必须有明确的输入、输出和验收标准。不要在软件模型未锁定时开始写复杂 RTL，否则后续仿真 mismatch 很难定位。
+
+## 4. 软件算法功能验证
+
+### 4.1 Golden Model 约定
+
+软件模型必须完全固定以下规则：
+
+| 项目 | 第一版约定 |
+|---|---|
+| 小波 | CDF 5/3 lifting |
+| 输入拆分 | `S=x[0::2]`，`D=x[1::2]` |
+| `S` 长度 | `ceil(N/2)` |
+| `D` 长度 | `floor(N/2)` |
+| predict | `D[k] = D[k] - floor((S[k] + edge(S,k+1))/2)` |
+| update | `S[k] = S[k] + floor((edge(D,k-1) + edge(D,k) + 2)/4)` |
+| 边界 | `edge(seq,k)` 端点重复 |
+| 右移 | signed floor right shift |
+| 2D 顺序 | 先行后列 |
+| 子带定义 | `LH=row low + column high`，`HL=row high + column low` |
+
+Python 中建议显式写函数：
+
+```text
+floor_div_pow2(value, shift)
+edge(seq, index)
+dwt53_forward_1d(x)
+dwt53_inverse_1d(S, D)
+dwt53_forward_2d(image)
+```
+
+不要直接混用 Python `//`、C 整数除法和 Verilog `/` 作为跨语言规格。RTL 和 Python 必须共同对齐到算法文档中的 signed floor right shift。
+
+### 4.2 软件验证用例
+
+软件模型先覆盖：
+
+| 用例 | 尺寸/范围 | 验收 |
+|---|---|---|
+| 极短一维 | `N=1,2,3,4,5` | 正反变换完全重构 |
+| 随机一维 | `N=1..128` | 正反变换完全重构 |
+| 全 0 图像 | `8x8`、`9x7` | 高频符合 golden 输出 |
+| 常数图像 | 多个常数值 | 高频符合 golden 输出 |
+| ramp 图像 | 横向、纵向递增 | 子带方向正确 |
+| impulse 图像 | 中心点、边界点 | 边界处理正确 |
+| 棋盘格 | 偶数和奇数尺寸 | 高频能量明显 |
+| 随机图像 | `8x8`、`16x16`、`17x15`、`64x64` | 生成 RTL 期望向量 |
+| 最大/最小值 | 0、255 组合 | 检查位宽增长 |
+
+软件阶段验收：
+
+```text
+idwt53(dwt53(x)) == x
+forward_2d 输出尺寸符合 ceil/floor 规则
+生成的 input/expected 向量可被 testbench 读取
+```
+
+### 4.3 向量文件格式
+
+建议使用简单文本格式，便于 VCS testbench 读取：
+
+```text
+vectors/
+├── case_000_meta.txt
+├── case_000_input.hex
+├── case_000_ll_exp.hex
+├── case_000_lh_exp.hex
+├── case_000_hl_exp.hex
+└── case_000_hh_exp.hex
+```
+
+`meta` 文件记录：
+
+```text
+WIDTH=17
+HEIGHT=15
+IN_W=8
+WORK_W=12
+BOUNDARY=edge_repeat_on_split_sequences
+SUBBAND_ORDER=LL,LH,HL,HH
+```
+
+子带文件按 row-major 顺序保存。奇数宽高时，四个子带尺寸分别为：
+
+```text
+LL: ceil(W/2) x ceil(H/2)
+LH: ceil(W/2) x floor(H/2)
+HL: floor(W/2) x ceil(H/2)
+HH: floor(W/2) x floor(H/2)
+```
+
+## 5. RTL 设计规格
+
+### 5.1 默认参数
+
+| 参数 | 默认值 | 说明 |
+|---|---:|---|
+| `IN_W` | 8 | 输入像素位宽 |
+| `WORK_W` | 12 | 内部 signed 工作位宽 |
+| `MAX_W` | 64 或 128 | 第一版最大图像宽度 |
+| `MAX_H` | 64 或 128 | 第一版最大图像高度 |
+| `LEVELS` | 1 | 第一版只做一级 |
+| `HAS_READY` | 1 | 输入输出保留 ready/valid 扩展空间 |
+
+第一版可以固定 `MAX_W/MAX_H`，降低控制复杂度。等 2D 功能通过后，再考虑完全运行时可配置尺寸。
+
+### 5.2 顶层接口建议
+
+```systemverilog
+module dwt_top #(
+    parameter int IN_W   = 8,
+    parameter int WORK_W = 12,
+    parameter int MAX_W  = 64,
+    parameter int MAX_H  = 64
+) (
+    input  logic clk,
+    input  logic rst_n,
+
+    input  logic cfg_start,
+    input  logic [$clog2(MAX_W+1)-1:0] cfg_width,
+    input  logic [$clog2(MAX_H+1)-1:0] cfg_height,
+    output logic status_busy,
+    output logic status_done,
+    output logic status_error,
+
+    input  logic                  in_valid,
+    output logic                  in_ready,
+    input  logic [IN_W-1:0]       in_data,
+    input  logic                  in_sof,
+    input  logic                  in_eol,
+    input  logic                  in_eof,
+
+    output logic                  out_valid,
+    input  logic                  out_ready,
+    output logic signed [WORK_W-1:0] out_data,
+    output logic [1:0]            out_band
+);
+```
+
+`out_band` 编码：
+
+```text
+00: LL
+01: LH
+10: HL
+11: HH
+```
+
+如果后续希望四子带独立输出，可以在 `dwt_subband_writer` 内部保留四路 FIFO，再封装成单流输出。
+
+### 5.3 模块划分
+
+| 模块 | 职责 |
+|---|---|
+| `dwt_pkg` | 参数、band 编码、函数定义 |
+| `dwt_top` | 配置、状态机、顶层连接 |
+| `dwt_1d_53` | 一维 CDF 5/3 lifting，输入一行或一列数据 |
+| `dwt_2d_frame` | frame-based 行列调度 |
+| `dwt_frame_mem` | 保存输入、中间 row low/high、输出子带 |
+| `dwt_subband_writer` | 按 row-major 顺序输出 `LL/LH/HL/HH` |
+
+第一版可把 `dwt_frame_mem` 写成可综合寄存器数组，便于 VCS 和 DC 前端综合通过。需要注意：真实芯片不应使用大规模寄存器数组替代 SRAM；后续若进入后端实现，应改为 SRAM wrapper 或 memory compiler 宏。
+
+### 5.4 数据位宽和符号
+
+- 输入像素先 zero-extend 到 `WORK_W`，再作为 signed 数据参与计算。
+- 高频和低频输出都使用 signed 二补码。
+- 所有右移必须使用算术右移，并确保操作数是 signed。
+- 软件模型、testbench 和 RTL 都按 `WORK_W` 检查溢出风险。
+- 第一版建议中间计算临时扩展 1 到 2 bit，再截回 `WORK_W`；若发生截断，必须在 golden model 中同步模拟。
+
+推荐第一版先让 `WORK_W=12`，并限制输入为 8-bit，这样一级 5/3 在常见图像范围内更容易避免溢出。
+
+### 5.5 控制状态机
+
+建议顶层分成以下状态：
+
+```text
+IDLE
+  -> LOAD_FRAME
+  -> ROW_DWT
+  -> COL_DWT_L
+  -> COL_DWT_H
+  -> WRITE_OUT
+  -> DONE
+```
+
+异常状态：
+
+```text
+ERROR_CFG     // width/height 为 0 或超过 MAX
+ERROR_STREAM  // sof/eol/eof 与 cfg_width/cfg_height 不一致
+```
+
+第一版可以不支持中途反压下的复杂重放，但必须保证 `in_ready/out_ready` 行为在 testbench 中可检查。
+
+## 6. VCS 前端仿真方案
+
+### 6.1 仿真目标
+
+VCS 只做前端功能仿真：
+
+- 编译 SystemVerilog RTL 和 testbench。
+- 从 `sw/vectors` 读取输入和期望输出。
+- 自动比较 `LL/LH/HL/HH`。
+- mismatch 时打印 band、坐标、RTL 值、expected 值。
+- 支持随机种子和多 case 回归。
+
+### 6.2 Makefile 目标
+
+建议提供：
+
+```text
+make vcs_1d
+make run_1d
+make vcs_2d
+make run_2d CASE=case_000
+make regress
+make clean
+```
+
+VCS 编译参数建议：
+
+```text
+vcs -full64 -sverilog -timescale=1ns/1ps \
+    -debug_access+all \
+    -f sim/filelist.f \
+    -top tb_dwt_2d_frame \
+    -l sim/compile.log
+```
+
+运行参数建议：
+
+```text
+./simv +CASE=sw/vectors/case_000 +DUMP_FSDB=0 -l sim/run_case_000.log
+```
+
+如果本机没有 Verdi/FSDB 环境，默认关闭波形，仅在 debug 时打开 VPD/VCD 或 FSDB。
+
+### 6.3 Testbench 检查点
+
+| 检查点 | 说明 |
+|---|---|
+| 配置检查 | `cfg_width/cfg_height` 与 vector meta 一致 |
+| 输入协议 | `sof/eol/eof` 位置正确 |
+| 输出数量 | 每个 band 输出数量等于对应尺寸 |
+| 输出顺序 | 每个 band row-major |
+| 数据比对 | RTL 输出逐点等于 expected |
+| 完成条件 | `status_done` 拉高，`status_error` 不拉高 |
+| 多 case | 每个 case 复位后重新配置 |
+
+仿真通过标准：
+
+```text
+PASS: all output samples match golden model
+PASS: status_done observed
+PASS: no status_error
+```
+
+## 7. DC + Nangate45 前端综合方案
+
+### 7.1 目标和限制
+
+DC 综合只用于前端可综合性、基础面积和基础时序评估：
+
+- 检查 RTL 是否可综合。
+- 使用 Nangate45 标准单元库进行 mapping。
+- 生成 timing、area、power、cell、constraint report。
+- 不做 P&R、CTS、寄生提取、后仿和 signoff STA。
+
+由于当前环境未在常见目录下找到明确的 Nangate45 `.db/.lib` 文件，综合脚本应使用环境变量传入库路径：
+
+```bash
+export NANGATE45_DB=/path/to/NangateOpenCellLibrary_typical.db
+export NANGATE45_LIB=/path/to/NangateOpenCellLibrary_typical.lib
+```
+
+实际路径可以用下面命令查找：
+
+```bash
+find /opt /usr/local /tools /eda /home -type f \
+  \( -iname '*Nangate*.db' -o -iname '*Nangate*.lib' -o -iname '*45nm*.db' -o -iname '*45nm*.lib' \) 2>/dev/null
+```
+
+DC 主要使用 `.db`；`.lib` 可作为人工检查或重新生成 `.db` 的输入。
+
+### 7.2 DC 约束建议
+
+第一版使用保守时钟约束：
+
+```tcl
+create_clock -name clk -period 10.0 [get_ports clk]
+set_clock_uncertainty 0.2 [get_clocks clk]
+set_input_delay  1.0 -clock clk [remove_from_collection [all_inputs] [get_ports clk]]
+set_output_delay 1.0 -clock clk [all_outputs]
+set_max_fanout 16 [current_design]
+```
+
+复位建议：
+
+```tcl
+set_false_path -from [get_ports rst_n]
+```
+
+如果 RTL 中使用寄存器数组模拟 frame memory，DC 会将其综合为大量触发器或锁存相关结构。综合报告中的面积只用于前端趋势参考，不代表真实 SRAM 宏实现面积。
+
+### 7.3 DC 脚本框架
+
+`syn/dc/run_dc.tcl` 建议包含：
+
+```tcl
+set TOP dwt_top
+
+if {![info exists ::env(NANGATE45_DB)]} {
+    error "Please set NANGATE45_DB to the Nangate45 .db file"
+}
+
+set_app_var search_path [list ./rtl ./syn/dc]
+set_app_var target_library [list $::env(NANGATE45_DB)]
+set_app_var link_library   [concat "*" $target_library]
+
+analyze -format sverilog {
+    rtl/dwt_pkg.sv
+    rtl/dwt_1d_53.sv
+    rtl/dwt_frame_mem.sv
+    rtl/dwt_subband_writer.sv
+    rtl/dwt_2d_frame.sv
+    rtl/dwt_top.sv
+}
+
+elaborate $TOP
+current_design $TOP
+link
+check_design
+
+source syn/dc/constraints.sdc
+
+compile_ultra
+
+report_timing  -max_paths 20 > syn/reports/${TOP}.timing.rpt
+report_area    -hierarchy    > syn/reports/${TOP}.area.rpt
+report_power                 > syn/reports/${TOP}.power.rpt
+report_qor                   > syn/reports/${TOP}.qor.rpt
+report_constraint -all_violators > syn/reports/${TOP}.constraints.rpt
+
+write -format ddc     -hierarchy -output syn/reports/${TOP}.ddc
+write -format verilog -hierarchy -output syn/reports/${TOP}.mapped.v
+write_sdc syn/reports/${TOP}.mapped.sdc
+```
+
+### 7.4 综合通过标准
+
+```text
+check_design 无严重错误
+link 无 unresolved reference
+compile_ultra 完成
+timing report 可生成
+area report 可生成
+mapped netlist 可生成
+```
+
+若 timing violation 存在，第一版记录最大负 slack、违例路径和可能的流水线切分点即可，不要求一次达到最终频率。
+
+## 8. 实现清单
+
+### 阶段 A：软件模型
+
+- [ ] 建立 `sw/dwt53_model.py`。
+- [ ] 实现 `floor_div_pow2`、`edge`、`dwt53_forward_1d`、`dwt53_inverse_1d`。
+- [ ] 实现 `dwt53_forward_2d`。
+- [ ] 覆盖极短长度、随机一维、随机二维、奇数尺寸。
+- [ ] 生成 `.hex` 输入和 expected 子带文件。
+- [ ] 软件自测输出 PASS/FAIL。
+
+### 阶段 B：一维 RTL
+
+- [ ] 建立 `rtl/dwt_pkg.sv`。
+- [ ] 实现 `rtl/dwt_1d_53.sv`。
+- [ ] 明确 signed 扩展和算术右移。
+- [ ] 支持奇数长度。
+- [ ] 编写 `tb/tb_dwt_1d_53.sv`。
+- [ ] VCS 逐点对齐软件 expected。
+
+### 阶段 C：二维 frame-based RTL
+
+- [ ] 实现 `dwt_frame_mem`。
+- [ ] 实现行方向 DWT 调度。
+- [ ] 实现列方向 DWT 调度。
+- [ ] 实现 `LL/LH/HL/HH` 子带写入。
+- [ ] 实现 `out_band` 单流输出。
+- [ ] 编写 `tb/tb_dwt_2d_frame.sv`。
+- [ ] 覆盖偶数和奇数图像尺寸。
+
+### 阶段 D：VCS 回归
+
+- [ ] 建立 `sim/filelist.f`。
+- [ ] 建立 `sim/Makefile`。
+- [ ] 支持单 case 运行。
+- [ ] 支持多 case regression。
+- [ ] mismatch 时输出 band/坐标/期望/实际。
+- [ ] 记录仿真日志。
+
+### 阶段 E：DC 综合
+
+- [ ] 建立 `syn/dc/run_dc.tcl`。
+- [ ] 建立 `syn/dc/constraints.sdc`。
+- [ ] 设置 `NANGATE45_DB`。
+- [ ] 跑 `check_design` 和 `compile_ultra`。
+- [ ] 生成 timing/area/power/qor/constraint 报告。
+- [ ] 记录最大频率估计、面积和主要违例。
+
+## 9. 里程碑和验收
+
+| 里程碑 | 产物 | 验收标准 |
+|---|---|---|
+| M1 | 软件 golden model | 所有软件自测 PASS |
+| M2 | 1D RTL + testbench | VCS 1D 回归 PASS |
+| M3 | 2D frame-based RTL | VCS 2D 回归 PASS |
+| M4 | DC 综合脚本 | `check_design/link/compile` 完成并生成报告 |
+| M5 | 实现报告 | 汇总仿真、面积、时序、问题和下一步 |
+
+每个里程碑完成后建议记录：
+
+```text
+日期
+commit id
+运行命令
+测试 case 数量
+PASS/FAIL 摘要
+遗留问题
+下一步动作
+```
+
+## 10. 风险和处理策略
+
+| 风险 | 表现 | 处理 |
+|---|---|---|
+| 边界规则不一致 | RTL 与 golden mismatch | 先用 `N=1..5` 一维 case 定位 |
+| signed 右移错误 | 负数高频不一致 | RTL 显式 `$signed(...) >>> shift` |
+| 奇数尺寸地址错误 | 子带数量或 packed 偏移错误 | 单独覆盖 `17x15`、`9x7` |
+| 寄存器数组面积过大 | DC area 极高 | 标记为前端验证限制，后续换 SRAM wrapper |
+| Nangate45 路径缺失 | DC 无法 link | 使用 `NANGATE45_DB` 环境变量，不硬编码 |
+| timing violation | DC timing failed | 记录路径，后续增加 pipeline 或拆分状态 |
+| VCS/Verdi 环境差异 | 波形 dump 失败 | dump 默认关闭，只保留日志比对 |
+
+## 11. 后续扩展路线
+
+一级 frame-based 5/3 版本通过后，再考虑：
+
+1. 增加 IDWT，用于端到端无损重构验证。
+2. 增加多级 DWT，只对上一级 `LL` 继续分解。
+3. 将 frame memory 替换为 SRAM wrapper。
+4. 设计 line-based 流式架构，降低整帧缓存。
+5. 增加 CDF 9/7 定点版本，用于有损压缩质量评估。
+6. 补充形式等价、门级仿真和后端实现流程。
+
+## 12. 第一版执行命令草案
+
+软件阶段：
+
+```bash
+python3 sw/dwt53_model.py --self-test
+python3 sw/gen_vectors.py --out sw/vectors --cases basic,random,odd
+```
+
+VCS 阶段：
+
+```bash
+make -C sim vcs_1d
+make -C sim run_1d
+make -C sim vcs_2d
+make -C sim regress
+```
+
+DC 阶段：
+
+```bash
+export NANGATE45_DB=/path/to/NangateOpenCellLibrary_typical.db
+dc_shell -f syn/dc/run_dc.tcl | tee syn/reports/dc.log
+```
+
+这些命令是后续实现脚本的目标形态；在对应文件创建前，它们作为设计约束和执行清单使用。
