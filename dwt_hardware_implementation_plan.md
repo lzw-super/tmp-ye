@@ -348,21 +348,26 @@ DC 综合只用于前端可综合性、基础面积和基础时序评估：
 - 生成 timing、area、power、cell、constraint report。
 - 不做 P&R、CTS、寄生提取、后仿和 signoff STA。
 
-由于当前环境未在常见目录下找到明确的 Nangate45 `.db/.lib` 文件，综合脚本应使用环境变量传入库路径：
+当前本机已找到可用于 DC 的 Nangate45 `.db` 文件：
 
-```bash
-export NANGATE45_DB=/path/to/NangateOpenCellLibrary_typical.db
-export NANGATE45_LIB=/path/to/NangateOpenCellLibrary_typical.lib
+```text
+/home/synopsys/syn/pdks/OpenROAD-flow-scripts/flow/platforms/nangate45/db/nangate.db
 ```
 
-实际路径可以用下面命令查找：
+综合脚本默认使用该路径，同时保留环境变量覆盖能力：
+
+```bash
+export NANGATE45_DB=/path/to/nangate.db
+```
+
+如果迁移到其他机器，实际路径可以用下面命令查找：
 
 ```bash
 find /opt /usr/local /tools /eda /home -type f \
   \( -iname '*Nangate*.db' -o -iname '*Nangate*.lib' -o -iname '*45nm*.db' -o -iname '*45nm*.lib' \) 2>/dev/null
 ```
 
-DC 主要使用 `.db`；`.lib` 可作为人工检查或重新生成 `.db` 的输入。
+DC 主要使用 `.db`；`.lib` 可作为人工检查或重新生成 `.db` 的输入。本机同时存在 `NangateOpenCellLibrary_typical.lib`，但当前前端综合流程直接使用 `nangate.db`。
 
 ### 7.2 DC 约束建议
 
@@ -370,11 +375,14 @@ DC 主要使用 `.db`；`.lib` 可作为人工检查或重新生成 `.db` 的输
 
 ```tcl
 create_clock -name clk -period 10.0 [get_ports clk]
-set_clock_uncertainty 0.2 [get_clocks clk]
+set_clock_uncertainty -setup 0.2 [get_clocks clk]
+set_clock_uncertainty -hold 0.0 [get_clocks clk]
 set_input_delay  1.0 -clock clk [remove_from_collection [all_inputs] [get_ports clk]]
 set_output_delay 1.0 -clock clk [all_outputs]
 set_max_fanout 16 [current_design]
 ```
+
+说明：前端 DC 阶段使用理想时钟，不做 CTS。若把 `0.2ns` uncertainty 同时施加到 hold，会人为产生大量理想时钟下的 min-delay 违例。因此当前脚本只给 setup 保留 margin，hold 约束留到后端真实时钟树阶段处理。
 
 复位建议：
 
@@ -386,47 +394,49 @@ set_false_path -from [get_ports rst_n]
 
 ### 7.3 DC 脚本框架
 
-`syn/dc/run_dc.tcl` 建议包含：
+当前 `syn/dc/run_dc.tcl` 使用综合 wrapper `dwt_2d_frame_syn_top` 作为 top。该 wrapper 固定 `dwt_2d_frame` 参数为 `IN_W=12`、`OUT_W=12`、`MAX_W=5`、`MAX_H=3`，用于匹配当前 VCS 已验证的 `5x3` directed case，并避免早期 frame-based 寄存器数组在 DC 中过度膨胀。
+
+脚本主要流程：
 
 ```tcl
-set TOP dwt_top
+set TOP dwt_2d_frame_syn_top
 
-if {![info exists ::env(NANGATE45_DB)]} {
-    error "Please set NANGATE45_DB to the Nangate45 .db file"
-}
+set DEFAULT_NANGATE45_DB "/home/synopsys/syn/pdks/OpenROAD-flow-scripts/flow/platforms/nangate45/db/nangate.db"
+# 若环境变量 NANGATE45_DB 存在，则优先使用环境变量。
 
-set_app_var search_path [list ./rtl ./syn/dc]
-set_app_var target_library [list $::env(NANGATE45_DB)]
-set_app_var link_library   [concat "*" $target_library]
+set_app_var search_path [list "$PROJECT_ROOT/rtl" "$SCRIPT_DIR"]
+set_app_var target_library [list $NANGATE45_DB]
+set_app_var link_library [concat "*" $target_library]
 
-analyze -format sverilog {
-    rtl/dwt_pkg.sv
-    rtl/dwt_1d_53.sv
-    rtl/dwt_frame_mem.sv
-    rtl/dwt_subband_writer.sv
-    rtl/dwt_2d_frame.sv
-    rtl/dwt_top.sv
-}
+analyze -format sverilog [list \
+    "$PROJECT_ROOT/rtl/dwt_pkg.sv" \
+    "$PROJECT_ROOT/rtl/dwt_2d_frame.sv" \
+    "$SCRIPT_DIR/dwt_2d_frame_syn_top.sv" \
+]
 
 elaborate $TOP
 current_design $TOP
 link
-check_design
+uniquify
+check_design > "$REPORT_DIR/${TOP}.pre_compile.check_design.rpt"
 
-source syn/dc/constraints.sdc
+source "$SCRIPT_DIR/constraints.sdc"
 
 compile_ultra
 
-report_timing  -max_paths 20 > syn/reports/${TOP}.timing.rpt
-report_area    -hierarchy    > syn/reports/${TOP}.area.rpt
-report_power                 > syn/reports/${TOP}.power.rpt
-report_qor                   > syn/reports/${TOP}.qor.rpt
-report_constraint -all_violators > syn/reports/${TOP}.constraints.rpt
+check_design > "$REPORT_DIR/${TOP}.check_design.rpt"
+report_timing -max_paths 20 > "$REPORT_DIR/${TOP}.timing.rpt"
+report_area -hierarchy > "$REPORT_DIR/${TOP}.area.rpt"
+report_power > "$REPORT_DIR/${TOP}.power.rpt"
+report_qor > "$REPORT_DIR/${TOP}.qor.rpt"
+report_constraint -all_violators > "$REPORT_DIR/${TOP}.constraints.rpt"
 
-write -format ddc     -hierarchy -output syn/reports/${TOP}.ddc
-write -format verilog -hierarchy -output syn/reports/${TOP}.mapped.v
-write_sdc syn/reports/${TOP}.mapped.sdc
+write -format ddc -hierarchy -output "$REPORT_DIR/${TOP}.ddc"
+write -format verilog -hierarchy -output "$REPORT_DIR/${TOP}.mapped.v"
+write_sdc "$REPORT_DIR/${TOP}.mapped.sdc"
 ```
+
+`pre_compile.check_design.rpt` 用于观察 elaboration 后的结构问题；`check_design.rpt` 是 compile 后最终检查结果。当前 DC 运行中，pre-compile 会报告 45 个 undriven-cell lint，compile 后主 `check_design.rpt` 无问题列表。
 
 ### 7.4 综合通过标准
 
@@ -644,12 +654,77 @@ mapped netlist 可生成
 
 ### 阶段 E：DC 综合
 
-- [ ] 建立 `syn/dc/run_dc.tcl`。
-- [ ] 建立 `syn/dc/constraints.sdc`。
-- [ ] 设置 `NANGATE45_DB`。
-- [ ] 跑 `check_design` 和 `compile_ultra`。
-- [ ] 生成 timing/area/power/qor/constraint 报告。
-- [ ] 记录最大频率估计、面积和主要违例。
+- [x] 建立 `syn/dc/run_dc.tcl`。
+- [x] 建立 `syn/dc/constraints.sdc`。
+- [x] 定位并支持 `NANGATE45_DB`。
+- [x] 跑 `check_design` 和 `compile_ultra`。
+- [x] 生成 timing/area/power/qor/constraint 报告。
+- [x] 记录最大频率估计、面积和主要违例。
+
+阶段 E 已添加代码：
+
+| 文件 | 内容 |
+|---|---|
+| `syn/dc/Makefile` | 提供 `synth` 和 `clean` 目标，封装 `dc_shell -f run_dc.tcl` 并将日志写入 `syn/reports/dc.log` |
+| `syn/dc/run_dc.tcl` | DC 综合主脚本，自动定位 Nangate45 DB、analyze/elaborate/link/compile、输出 report/DDC/mapped netlist/mapped SDC |
+| `syn/dc/constraints.sdc` | 10ns 时钟、setup uncertainty、输入输出 delay、复位 false path、max fanout 约束 |
+| `syn/dc/dwt_2d_frame_syn_top.sv` | DC-only 综合 wrapper，固定 `dwt_2d_frame` 参数为 `IN_W=12`、`OUT_W=12`、`MAX_W=5`、`MAX_H=3` |
+| `.gitignore` | 忽略 `syn/reports/`、DC `alib-52`、SVF、日志和中间分析文件 |
+
+阶段 E 实现说明：
+
+- 综合 top 使用 `dwt_2d_frame_syn_top`，不是最终系统级 `dwt_top`。当前目的是验证 2D frame-based RTL 的可综合性和基础 PPA 趋势。
+- 初始尝试按 `dwt_2d_frame` 默认 `MAX_W=8`、`MAX_H=8` 直接综合时，`compile_ultra` 耗时明显偏长；根因是 frame memory、row/column 中间结果和四子带缓存都会被映射成寄存器阵列。为建立稳定前端闭环，当前先固定到已验证的 `5x3` 最大 directed case。
+- `NANGATE45_DB` 默认路径为 `/home/synopsys/syn/pdks/OpenROAD-flow-scripts/flow/platforms/nangate45/db/nangate.db`，也可通过环境变量覆盖。
+- `set_clock_uncertainty` 只作用于 setup。早期脚本把 0.2ns 同时作用于 hold，导致理想时钟下出现大量 hold violation；修正后 `report_constraint -all_violators` 显示无 violated constraints。
+- `check_design` 分为 compile 前和 compile 后两份报告。compile 前存在 45 个 `LINT-1` undriven-cell warning，compile 后主报告无问题列表。
+- 当前仍有若干可接受的前端提示：`dwt_2d_frame.sv` 中 signed/unsigned 转换警告、时钟高扇出提示、mapped Verilog 写出 assign/tran 提示。时钟高扇出与未做 CTS 有关，不作为本阶段阻塞项。
+
+阶段 E 验证记录：
+
+```text
+日期：2026-06-16
+分支：dwt-golden-model
+红灯命令：
+  make -C syn/dc synth
+红灯结果：
+  make: *** syn/dc: 没有那个文件或目录。 停止。
+
+调试记录：
+  第一次创建 DC 脚本后，直接综合默认 8x8 frame RTL 可完成 analyze/elaborate/link，
+  但 compile_ultra 阶段耗时过长，手动中断。
+  之后增加 dwt_2d_frame_syn_top，将综合规模固定为 MAX_W=5、MAX_H=3。
+  初版 SDC 产生 hold violation，根因为 setup/hold 共用 0.2ns uncertainty；
+  改为 setup-only uncertainty 后约束报告收敛。
+
+绿灯命令：
+  make -C syn/dc clean && make -C syn/dc synth
+绿灯结果：
+  INFO: DC synthesis completed for dwt_2d_frame_syn_top
+  report_constraint: This design has no violated constraints.
+  report_timing: critical path length 2.76ns, setup slack 7.00ns at 10.00ns clock
+  report_qor: setup violating paths 0, hold violating paths 0
+  report_area: total cell area 11572.595930, cells 5814, sequential cells 1285
+  report_power: total dynamic power 826.4378uW, leakage power 264.8832uW
+```
+
+综合输出文件：
+
+```text
+syn/reports/dc.log
+syn/reports/dwt_2d_frame_syn_top.pre_compile.check_design.rpt
+syn/reports/dwt_2d_frame_syn_top.check_design.rpt
+syn/reports/dwt_2d_frame_syn_top.timing.rpt
+syn/reports/dwt_2d_frame_syn_top.area.rpt
+syn/reports/dwt_2d_frame_syn_top.power.rpt
+syn/reports/dwt_2d_frame_syn_top.qor.rpt
+syn/reports/dwt_2d_frame_syn_top.constraints.rpt
+syn/reports/dwt_2d_frame_syn_top.ddc
+syn/reports/dwt_2d_frame_syn_top.mapped.v
+syn/reports/dwt_2d_frame_syn_top.mapped.sdc
+```
+
+这些输出文件是运行产物，默认不提交。后续若需要固定某次综合结果，可以单独建立 `reports/archive/` 或以 release artifact 方式保存。
 
 ## 9. 里程碑和验收
 
@@ -681,7 +756,7 @@ PASS/FAIL 摘要
 | signed 右移错误 | 负数高频不一致 | RTL 显式 `$signed(...) >>> shift` |
 | 奇数尺寸地址错误 | 子带数量或 packed 偏移错误 | 单独覆盖 `17x15`、`9x7` |
 | 寄存器数组面积过大 | DC area 极高 | 标记为前端验证限制，后续换 SRAM wrapper |
-| Nangate45 路径缺失 | DC 无法 link | 使用 `NANGATE45_DB` 环境变量，不硬编码 |
+| Nangate45 路径差异 | DC 无法 link | 脚本提供本机默认路径，并支持 `NANGATE45_DB` 环境变量覆盖 |
 | timing violation | DC timing failed | 记录路径，后续增加 pipeline 或拆分状态 |
 | VCS/Verdi 环境差异 | 波形 dump 失败 | dump 默认关闭，只保留日志比对 |
 
@@ -711,14 +786,13 @@ VCS 阶段：
 make -C sim vcs_1d
 make -C sim run_1d
 make -C sim vcs_2d
-make -C sim regress
+make -C sim regression
 ```
 
 DC 阶段：
 
 ```bash
-export NANGATE45_DB=/path/to/NangateOpenCellLibrary_typical.db
-dc_shell -f syn/dc/run_dc.tcl | tee syn/reports/dc.log
+make -C syn/dc synth
 ```
 
-这些命令是后续实现脚本的目标形态；在对应文件创建前，它们作为设计约束和执行清单使用。
+这些命令是当前工程已实现的主要入口；若迁移环境中的 Nangate45 DB 路径不同，可在运行 DC 前先设置 `NANGATE45_DB`。

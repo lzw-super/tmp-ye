@@ -13,3 +13,16 @@ sim/*.fsdb
 sim/DVEfiles/
 sim/verdiLog/
 sim/novas.*
+
+# DC generated files
+syn/reports/*
+syn/dc/alib-52/
+syn/dc/default.svf
+syn/dc/command.log
+syn/dc/filenames.log
+syn/dc/filenames_*.log
+syn/dc/*.db
+syn/dc/*.mr
+syn/dc/*.pvk
+syn/dc/*-verilog.pvl
+syn/dc/*-verilog.syn
