@@ -1,2 +1,15 @@
 __pycache__/
 *.py[cod]
+
+# VCS/Verdi generated files
+sim/csrc/
+sim/*simv*
+sim/*.daidir/
+sim/*.log
+sim/*.o
+sim/*.key
+sim/*.vpd
+sim/*.fsdb
+sim/DVEfiles/
+sim/verdiLog/
+sim/novas.*

@@ -502,12 +502,55 @@ mapped netlist 可生成
 
 ### 阶段 B：一维 RTL
 
-- [ ] 建立 `rtl/dwt_pkg.sv`。
-- [ ] 实现 `rtl/dwt_1d_53.sv`。
-- [ ] 明确 signed 扩展和算术右移。
-- [ ] 支持奇数长度。
-- [ ] 编写 `tb/tb_dwt_1d_53.sv`。
-- [ ] VCS 逐点对齐软件 expected。
+- [x] 建立 `rtl/dwt_pkg.sv`。
+- [x] 实现 `rtl/dwt_1d_53.sv`。
+- [x] 明确 signed 扩展和算术右移。
+- [x] 支持奇数长度。
+- [x] 编写 `tb/tb_dwt_1d_53.sv`。
+- [x] VCS 逐点对齐软件 expected。
+
+阶段 B 已添加代码：
+
+| 文件 | 内容 |
+|---|---|
+| `rtl/dwt_pkg.sv` | 定义 `LL/LH/HL/HH` band 编码，供后续 2D 顶层和 writer 复用 |
+| `rtl/dwt_1d_53.sv` | 可综合 batch 型 1D CDF 5/3 RTL，流程为 load -> split -> predict -> update -> packed 输出 |
+| `tb/tb_dwt_1d_53.sv` | 自检 testbench，覆盖 single、even4、odd5、signed7、ramp8 五组样例 |
+| `sim/filelist_1d.f` | 1D VCS 编译文件列表 |
+| `sim/Makefile` | VCS 编译/运行/清理目标，使用 `-full64`、`-LDFLAGS -Wl,--no-as-needed`、`-kdb` |
+| `sim/pthread_yield_shim.c` | 兼容本机 VCS 链接环境的 `pthread_yield` shim |
+
+阶段 B 实现说明：
+
+- `dwt_1d_53` 第一版采用整条序列缓存的 batch 结构，便于验证算法和后续 2D frame-based 调度。
+- 顶层握手为 `start/cfg_len` 加输入 `valid/ready`，输出按 packed 顺序先 `L[0..]` 后 `H[0..]`，并用 `out_is_high` 标记当前输出属于高频子带。
+- RTL 内部使用 signed 工作数组，predict/update 中间和扩展通过显式 signed 扩展和 `>>>` 算术右移表达。
+- 支持 `N=1`，此时 `high_len=0`，跳过 predict/update 后直接输出低频样本。
+- `ST_DONE` 支持下一次 `start` 重新配置并进入 `LOAD`，testbench 可以连续跑多个 case。
+
+阶段 B 验证记录：
+
+```text
+日期：2026-06-16
+分支：dwt-golden-model
+运行命令：
+  make -C sim clean run_1d
+结果：
+  VCS compile/elab/link 通过
+  Verdi KDB elaboration done: 0 error(s), 0 warning(s)
+  [CASE] single len=1
+  [CASE] even4 len=4
+  [CASE] odd5 len=5
+  [CASE] signed7 len=7
+  [CASE] ramp8 len=8
+  [PASS] tb_dwt_1d_53 checked=25 mismatches=0
+```
+
+调试记录：
+
+- 初始红灯为 `../rtl/dwt_1d_53.sv` 缺失，证明 testbench/filelist 对目标 RTL 有效。
+- 首次 VCS 链接出现大量 `vfs_*` undefined reference，修复方式是在 Makefile 中加入 `-LDFLAGS -Wl,--no-as-needed`。
+- 首次多 case 仿真卡在第二个 case 输入阶段，根因为 `ST_DONE` 只回到 `IDLE` 而没有消费新的 `start` 配置；已修复为 `ST_DONE` 可直接重新启动。
 
 ### 阶段 C：二维 frame-based RTL
 
