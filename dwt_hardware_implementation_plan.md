@@ -554,13 +554,52 @@ mapped netlist 可生成
 
 ### 阶段 C：二维 frame-based RTL
 
-- [ ] 实现 `dwt_frame_mem`。
-- [ ] 实现行方向 DWT 调度。
-- [ ] 实现列方向 DWT 调度。
-- [ ] 实现 `LL/LH/HL/HH` 子带写入。
-- [ ] 实现 `out_band` 单流输出。
-- [ ] 编写 `tb/tb_dwt_2d_frame.sv`。
-- [ ] 覆盖偶数和奇数图像尺寸。
+- [x] 实现 `dwt_frame_mem`。
+- [x] 实现行方向 DWT 调度。
+- [x] 实现列方向 DWT 调度。
+- [x] 实现 `LL/LH/HL/HH` 子带写入。
+- [x] 实现 `out_band` 单流输出。
+- [x] 编写 `tb/tb_dwt_2d_frame.sv`。
+- [x] 覆盖偶数和奇数图像尺寸。
+
+阶段 C 已添加代码：
+
+| 文件 | 内容 |
+|---|---|
+| `rtl/dwt_2d_frame.sv` | frame-based 2D CDF 5/3 RTL，集成输入 frame memory、行变换、列变换、四子带缓存和 `out_band` 单流输出 |
+| `tb/tb_dwt_2d_frame.sv` | 自检 testbench，覆盖 `small2x2`、`ramp5x3`、`checker5x3` |
+| `sim/filelist_2d.f` | 2D VCS 编译文件列表 |
+| `sim/Makefile` | 新增 `vcs_2d`、`run_2d` 目标，并扩展 `clean` 清理 2D 仿真产物 |
+
+阶段 C 实现说明：
+
+- 第一版为了尽快完成 2D frame-based 闭环，没有单独拆出 `dwt_frame_mem` 和 `dwt_subband_writer` 文件；对应逻辑集成在 `dwt_2d_frame.sv` 内部，后续进入 2D 架构优化或 DC 面积分析后再拆分模块边界。
+- `dwt_2d_frame` 接口使用 `start/cfg_width/cfg_height` 配置，输入按 row-major 顺序通过 `valid/ready` 加载完整图像。
+- 内部流程为 `LOAD -> ROW_SPLIT -> ROW_PREDICT -> ROW_UPDATE -> COL_L_* -> COL_H_* -> OUTPUT`。
+- 行方向中间结果保存为 `row_l_mem/row_h_mem`，列方向输出保存为 `ll_mem/lh_mem/hl_mem/hh_mem`。
+- 输出按 `LL -> LH -> HL -> HH` row-major 顺序发送，`out_band` 编码沿用 `dwt_pkg.sv` 中的 `00/01/10/11` 定义。
+- 当前验证尺寸覆盖偶数宽高 `2x2` 和奇数宽高 `5x3`，并通过 checker case 覆盖负数 `HH=-510` 的 signed 数据路径。
+
+阶段 C 验证记录：
+
+```text
+日期：2026-06-16
+分支：dwt-golden-model
+运行命令：
+  make -C sim clean run_2d
+结果：
+  VCS compile/elab/link 通过
+  Verdi KDB elaboration done: 0 error(s), 0 warning(s)
+  [CASE] small2x2 width=2 height=2
+  [CASE] ramp5x3 width=5 height=3
+  [CASE] checker5x3 width=5 height=3
+  [PASS] tb_dwt_2d_frame checked=34 mismatches=0
+```
+
+调试记录：
+
+- 初始红灯为 `../rtl/dwt_2d_frame.sv` 缺失，证明 2D testbench/filelist 对目标 RTL 有效。
+- 2D RTL 初版在 VCS 上直接通过三组 directed case；后续阶段 D 会把它纳入统一 regression，并可进一步改为从 `sw/vectors/` 自动读取更多 case。
 
 ### 阶段 D：VCS 回归
 
