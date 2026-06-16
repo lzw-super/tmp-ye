@@ -603,12 +603,44 @@ mapped netlist 可生成
 
 ### 阶段 D：VCS 回归
 
-- [ ] 建立 `sim/filelist.f`。
-- [ ] 建立 `sim/Makefile`。
-- [ ] 支持单 case 运行。
-- [ ] 支持多 case regression。
-- [ ] mismatch 时输出 band/坐标/期望/实际。
-- [ ] 记录仿真日志。
+- [x] 建立 `sim/filelist.f`。
+- [x] 建立 `sim/Makefile`。
+- [x] 支持单 case 运行。
+- [x] 支持多 case regression。
+- [x] mismatch 时输出 band/坐标/期望/实际。
+- [x] 记录仿真日志。
+
+阶段 D 已添加代码：
+
+| 文件 | 内容 |
+|---|---|
+| `sim/filelist.f` | 汇总当前 DWT RTL/testbench 源文件，作为统一 source inventory |
+| `sim/Makefile` | 新增 `regression` 和 `list` 目标，区分 `compile_1d.log/run_1d.log`、`compile_2d.log/run_2d.log` |
+
+阶段 D 实现说明：
+
+- 单项运行仍使用 `make -C sim run_1d` 和 `make -C sim run_2d`。
+- 统一回归入口为 `make -C sim regression`，内部执行 `clean -> run_1d -> clean -> run_2d`。
+- VCS 运行不能并行复用同一个 `sim/csrc` 目录。之前并行跑 1D/2D 时出现 `rmapats.so` 和 SDB database 竞争，因此 regression 目标显式顺序执行。
+- `sim/filelist.f` 用作源文件总览；当前 quick run 仍使用 `filelist_1d.f`、`filelist_2d.f`，避免不相关 top module 进入单项编译。
+- mismatch 输出已经在 testbench 中实现：1D 打印 sample、actual、expected、`out_is_high`；2D 打印 sample、actual band/data、expected band/data。
+
+阶段 D 验证记录：
+
+```text
+日期：2026-06-16
+分支：dwt-golden-model
+红灯命令：
+  make -C sim regression
+红灯结果：
+  make: *** 没有规则可制作目标“regression”。 停止。
+
+绿灯命令：
+  make -C sim regression
+绿灯结果：
+  [PASS] tb_dwt_1d_53 checked=25 mismatches=0
+  [PASS] tb_dwt_2d_frame checked=34 mismatches=0
+```
 
 ### 阶段 E：DC 综合
 
