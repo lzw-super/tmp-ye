@@ -445,12 +445,60 @@ mapped netlist 可生成
 
 ### 阶段 A：软件模型
 
-- [ ] 建立 `sw/dwt53_model.py`。
-- [ ] 实现 `floor_div_pow2`、`edge`、`dwt53_forward_1d`、`dwt53_inverse_1d`。
-- [ ] 实现 `dwt53_forward_2d`。
-- [ ] 覆盖极短长度、随机一维、随机二维、奇数尺寸。
-- [ ] 生成 `.hex` 输入和 expected 子带文件。
-- [ ] 软件自测输出 PASS/FAIL。
+- [x] 建立 `sw/dwt53_model.py`。
+- [x] 实现 `floor_div_pow2`、`edge`、`dwt53_forward_1d`、`dwt53_inverse_1d`。
+- [x] 实现 `dwt53_forward_2d`。
+- [x] 覆盖极短长度、随机一维、随机二维、奇数尺寸。
+- [x] 生成 `.hex` 输入和 expected 子带文件。
+- [x] 软件自测输出 PASS/FAIL。
+
+阶段 A 已添加代码：
+
+| 文件 | 内容 |
+|---|---|
+| `sw/dwt53_model.py` | CDF 5/3 golden model，包含 signed floor right shift、端点重复边界、1D 正反变换、2D 正变换、子带尺寸计算和 hex 向量写出 |
+| `sw/gen_vectors.py` | deterministic 向量生成入口，支持 `basic`、`random`、`odd` 三组 case |
+| `sw/test_dwt53_model.py` | golden model 单元测试，覆盖手算样例、1D 重构、2D 子带尺寸、空子带自测和向量写出 |
+| `sw/test_gen_vectors.py` | 向量生成脚本测试，覆盖 basic case 文件生成和奇数尺寸 meta |
+| `sw/vectors/` | 已生成 8 组 RTL 输入/期望输出向量，共 48 个文件 |
+| `.gitignore` | 忽略 Python `__pycache__` 和 `.pyc` 运行产物 |
+
+阶段 A 验证记录：
+
+```text
+日期：2026-06-16
+分支：dwt-golden-model
+运行命令：
+  cd sw && python3 -m unittest test_dwt53_model.py test_gen_vectors.py
+结果：
+  Ran 9 tests in 10.345s
+  OK
+
+运行命令：
+  cd sw && python3 dwt53_model.py --self-test
+结果：
+  PASS: dwt53_model self-test
+
+运行命令：
+  cd sw && python3 gen_vectors.py --out vectors --cases basic,random,odd --seed 1
+结果：
+  PASS: generated 8 case(s) under vectors
+
+运行命令：
+  cd sw && python3 - <<'PY'
+  # 校验每个 hex 文件行数与 meta 中 WIDTH/HEIGHT、子带尺寸一致
+  PY
+结果：
+  ok: vector line counts match metadata for all cases
+```
+
+实现说明：
+
+- `dwt53_forward_1d()` 按 `S=x[0::2]`、`D=x[1::2]` 拆分，predict 阶段先更新全部 `D`，update 阶段再更新 `S`。
+- `dwt53_inverse_1d()` 先撤销 update，再撤销 predict，用于验证 1D 整数到整数变换可无损重构。
+- `dwt53_forward_2d()` 先处理每一行，再分别对 `row_low`、`row_high` 的列做 1D DWT，输出 `LL/LH/HL/HH`。
+- 空子带使用空列表保存实际数据；理论尺寸仍写入 meta，例如 `1x1` 输入时 `LH` 逻辑尺寸为 `0 x 1`，hex 文件为空。
+- hex 输出采用二补码截取到目标位宽，输入默认 `IN_W=8`，子带默认 `WORK_W=12`。
 
 ### 阶段 B：一维 RTL
 
