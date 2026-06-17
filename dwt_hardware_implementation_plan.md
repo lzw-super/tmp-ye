@@ -4,9 +4,9 @@
 关联文档：[dwt_hardware_algorithm_document.md](dwt_hardware_algorithm_document.md)  
 目标：在正式硬件化设计前，先完成软件算法功能验证，再按可综合 RTL 的方式实现 CDF 5/3 2D DWT，并通过 VCS 前端仿真和 Design Compiler + Nangate45 工艺库完成前端综合检查。
 
-## 1. 实现范围
+## 1. 实现范围和版本路线
 
-第一版只实现工程闭环所需的最小硬件版本：
+第一版只实现工程闭环所需的最小硬件版本，目前已基本闭环：
 
 - 小波类型：CDF 5/3 lifting。
 - 处理模式：一级 2D DWT。
@@ -17,15 +17,44 @@
 - 验证目标：RTL 输出逐点等于软件 golden model。
 - 综合目标：只做 DC 前端综合，不做布局布线、STA signoff、功耗 signoff、DFT、形式验证和后仿。
 
-本版本不包含：
+当前已完成内容：
 
-- CDF 9/7 定点乘法版本。
-- 多级 DWT。
-- line-based 流式低缓存架构。
+```text
+软件 golden model
+  -> 1D RTL + directed VCS
+  -> 2D frame-based RTL + directed VCS
+  -> VCS regression
+  -> DC + Nangate45 小规模综合
+  -> DC signed/unsigned warning 清理
+```
+
+后续扩展仍然限定在前端验证范围内：
+
+- VCS 功能仿真：RTL 与软件 golden vector 逐点一致。
+- DC 前端综合：analyze/elaborate/link/compile、`check_design`、timing/area/qor/constraint 报告。
+- 记录资源、时序、warning 和规模变化趋势。
+- 不做 P&R、CTS、寄生提取、门级后仿、DFT、形式验证和 signoff STA。
+
+后续版本建议按下面顺序推进：
+
+| 版本 | 目标 | 主要验收 |
+|---|---|---|
+| V2 | testbench 自动读取 `sw/vectors/` | `make -C sim run_2d_vectors` 覆盖 8x8、9x7、17x15 case |
+| V3 | 参数规模扩展和多 wrapper 综合 | 小/中尺寸 VCS PASS，DC 生成分尺寸报告 |
+| V4 | 顶层协议封装和 stream 边界检查 | `dwt_top` 支持 `sof/eol/eof`，异常流触发 `status_error` |
+| V5 | 模块化拆分 frame memory 和 subband writer | 行为不变，VCS regression PASS，DC 面积趋势不劣化 |
+| V6 | IDWT 软件和 RTL 反变换 | `IDWT(DWT(x)) == x`，正反链路 VCS PASS |
+| V7 | 多级 DWT | 2-level `LL` 递归分解与 golden model 一致 |
+| V8 | line-based 低缓存架构 | 与 frame-based/golden 输出一致，DC 资源显著下降 |
+| V9 | CDF 9/7 定点版本 | 固定位宽误差在软件模型约束内，VCS/DC 前端通过 |
+
+仍不作为本项目前端阶段目标：
+
 - AXI/DDR/DMA 系统集成。
-- SRAM compiler 宏单元实例化。
+- SRAM compiler 宏单元实例化和真实宏库时序收敛。
+- 后端物理实现和 signoff。
 
-这些内容可以在一级 frame-based 5/3 版本通过后再扩展。
+如果需要面向真实芯片继续推进，建议在 V8 line-based 或 SRAM wrapper 版本稳定后，再单独建立后端实现文档。
 
 ## 2. 推荐工程目录
 
@@ -65,6 +94,8 @@
 
 ## 3. 总体开发流程
 
+第一版闭环流程：
+
 ```text
 算法文档确认
   -> Python golden model
@@ -78,7 +109,20 @@
   -> 汇总面积、时序、资源和问题清单
 ```
 
-每一阶段必须有明确的输入、输出和验收标准。不要在软件模型未锁定时开始写复杂 RTL，否则后续仿真 mismatch 很难定位。
+扩展阶段流程：
+
+```text
+扩大 golden vector 覆盖
+  -> VCS 自动读向量回归
+  -> 参数化 MAX_W/MAX_H 和综合 wrapper
+  -> 顶层协议封装
+  -> 模块边界拆分
+  -> IDWT / 多级 / line-based / 9/7 按版本推进
+  -> 每个版本都跑 VCS regression + DC synth/check
+  -> 更新本实现文档中的结果、问题和下一步
+```
+
+每一阶段必须有明确的输入、输出和验收标准。不要在软件模型未锁定时开始写复杂 RTL，否则后续仿真 mismatch 很难定位。扩展阶段也不跳过前端综合，哪怕只是架构重构，也必须确认 `check_design/link/compile` 没有退化。
 
 ## 4. 软件算法功能验证
 
@@ -781,6 +825,242 @@ syn/reports/dwt_2d_frame_syn_top.mapped.sdc
   report_qor: setup violating paths 0, hold violating paths 0
 ```
 
+### 阶段 G：自动读取 golden vector 的 VCS 回归
+
+- [ ] 新增可复用 testbench 文件读取工具。
+- [ ] 新增 2D vector-driven testbench。
+- [ ] 支持从 `sw/vectors/*_meta.txt` 读取 `WIDTH/HEIGHT/IN_W/WORK_W` 和四子带尺寸。
+- [ ] 支持读取 `input.hex`、`ll/lh/hl/hh_exp.hex` 并打包为 `LL -> LH -> HL -> HH` 输出顺序。
+- [ ] 支持通过 plusarg 指定单 case 或 case list。
+- [ ] 在 `sim/Makefile` 中新增 `vcs_2d_vectors`、`run_2d_vectors`、`regression_vectors`。
+- [ ] 覆盖 `8x8`、`9x7`、`17x15`，`64x64` 放到阶段 H 规模扩展后启用。
+- [ ] mismatch 打印 case 名、band、坐标、线性 sample index、expected、actual。
+
+建议文件清单：
+
+| 文件 | 动作 | 内容 |
+|---|---|---|
+| `tb/file_io_utils.sv` | 新建 | 读取 key-value meta、hex 数据、计算子带 packed offset |
+| `tb/tb_dwt_2d_vectors.sv` | 新建 | 参数化 `MAX_W/MAX_H` 的 2D 向量回归 testbench |
+| `sim/filelist_2d_vectors.f` | 新建 | vector-driven 2D 仿真源文件列表 |
+| `sim/Makefile` | 修改 | 新增 vector 回归目标，保持原 directed regression 可单独运行 |
+| `dwt_hardware_implementation_plan.md` | 修改 | 记录阶段 G case 数量和 PASS/FAIL 摘要 |
+
+建议验收命令：
+
+```bash
+make -C sim clean run_2d_vectors CASE=../sw/vectors/case_002_random_8x8
+make -C sim clean regression_vectors
+```
+
+阶段 G 通过标准：
+
+```text
+所有启用 case 输出数量等于 WIDTH * HEIGHT
+每个输出 sample 的 band 和 data 均等于 golden vector
+VCS 日志出现 [PASS] tb_dwt_2d_vectors
+原有 make -C sim regression 仍 PASS
+```
+
+### 阶段 H：参数规模扩展和 DC wrapper 矩阵
+
+- [ ] 将 2D vector testbench 参数扩展到 `MAX_W=17`、`MAX_H=15`。
+- [ ] 启用 `case_005_ramp_17x15`、`case_007_constant_17x15`。
+- [ ] 评估 `case_004_random_64x64` 的 VCS runtime 和波形关闭后的日志大小。
+- [ ] 新增 DC wrapper：`5x3`、`17x15` 两档，保留 `64x64` 为架构优化后的目标。
+- [ ] 将 DC 脚本改为可通过 `TOP` 或 `SYN_TOP` 变量选择 wrapper。
+- [ ] 将 `syn/reports/` 输出按 top 名区分，避免覆盖不同规模报告。
+- [ ] 汇总不同尺寸的 cell area、sequential cell count、critical path、warning。
+
+建议文件清单：
+
+| 文件 | 动作 | 内容 |
+|---|---|---|
+| `syn/dc/dwt_2d_frame_syn_top_5x3.sv` | 新建或重命名 | 小规模综合 wrapper |
+| `syn/dc/dwt_2d_frame_syn_top_17x15.sv` | 新建 | 中规模综合 wrapper |
+| `syn/dc/run_dc.tcl` | 修改 | 支持环境变量选择 top 和额外源文件 |
+| `syn/dc/Makefile` | 修改 | 新增 `synth_5x3`、`synth_17x15`、`synth_matrix` |
+| `dwt_hardware_implementation_plan.md` | 修改 | 增加面积/时序对比表 |
+
+建议验收命令：
+
+```bash
+make -C sim clean regression_vectors
+make -C syn/dc clean synth_5x3 check_no_ver318
+make -C syn/dc synth_17x15 check_no_ver318
+```
+
+阶段 H 通过标准：
+
+```text
+VCS 向量回归覆盖 17x15 case
+DC 5x3 和 17x15 wrapper 均完成 link/compile
+report_constraint 无 violated constraints，或明确记录 setup/hold 违例和路径
+综合报告中无 VER-318
+```
+
+说明：当前 frame-based RTL 使用寄存器数组模拟整帧缓存，`64x64` 直接 DC compile 可能耗时和面积都不具备参考价值。`64x64` 应先作为 VCS 功能规模目标，DC 目标建议等 V8 line-based 或 memory wrapper 后再启用。
+
+### 阶段 I：`dwt_top` 顶层协议封装
+
+- [ ] 新建 `rtl/dwt_top.sv`，封装 `dwt_2d_frame`。
+- [ ] 输入接口增加 `cfg_start`、`in_sof`、`in_eol`、`in_eof`。
+- [ ] 输出接口统一为 `status_busy/status_done/status_error`。
+- [ ] 检查输入流位置：首样本要求 `in_sof=1`，每行最后一个样本要求 `in_eol=1`，最后一个样本要求 `in_eof=1`。
+- [ ] 正常流透传到 `dwt_2d_frame` 并保持输出顺序不变。
+- [ ] 异常流进入 error 状态，VCS 检查 `status_error=1` 且不输出错误数据。
+- [ ] 新增 DC top wrapper 对 `dwt_top` 综合。
+
+建议文件清单：
+
+| 文件 | 动作 | 内容 |
+|---|---|---|
+| `rtl/dwt_top.sv` | 新建 | 顶层配置、stream 标记检查、状态映射 |
+| `tb/tb_dwt_top.sv` | 新建 | 正常帧、错误 sof/eol/eof、非法尺寸 directed case |
+| `sim/filelist_top.f` | 新建 | 顶层 VCS 源列表 |
+| `syn/dc/dwt_top_syn_top.sv` | 新建 | DC-only 顶层 wrapper |
+| `sim/Makefile` | 修改 | 新增 `vcs_top`、`run_top` |
+| `syn/dc/Makefile` | 修改 | 新增 `synth_top` |
+
+建议验收命令：
+
+```bash
+make -C sim clean run_top
+make -C syn/dc clean synth_top check_no_ver318
+```
+
+阶段 I 通过标准：
+
+```text
+正常 directed case 与 2D golden 输出一致
+错误 sof/eol/eof case 触发 status_error
+非法 width/height case 触发 status_error
+DC 顶层 wrapper 完成 compile 并生成 report
+```
+
+### 阶段 J：模块化拆分 frame memory 和 subband writer
+
+- [ ] 从 `dwt_2d_frame.sv` 拆出 frame/intermediate/subband storage 的访问边界。
+- [ ] 新建 `rtl/dwt_frame_mem.sv`，保留寄存器数组实现作为前端可综合模型。
+- [ ] 新建 `rtl/dwt_subband_writer.sv`，负责 `LL -> LH -> HL -> HH` row-major 输出。
+- [ ] `dwt_2d_frame.sv` 只保留行列 DWT 调度和控制状态机。
+- [ ] 保持接口行为不变，原有 directed 和 vector testbench 不修改期望数据。
+- [ ] DC 报告与拆分前比较：cell area、critical path、warning 不出现非预期退化。
+
+建议验收命令：
+
+```bash
+make -C sim clean regression
+make -C sim clean regression_vectors
+make -C syn/dc clean synth_5x3 check_no_ver318
+```
+
+阶段 J 通过标准：
+
+```text
+拆分前后 VCS 输出逐点一致
+DC compile 完成，check_design 无严重错误
+面积/时序变化记录在阶段 J 验证记录中
+```
+
+### 阶段 K：IDWT 软件和 RTL 反变换
+
+- [ ] 在 `sw/dwt53_model.py` 中补齐 `idwt53_forward_2d` 或 `dwt53_inverse_2d`。
+- [ ] 增加软件测试：`idwt53_2d(dwt53_2d(image)) == image`。
+- [ ] 新增 `rtl/idwt_1d_53.sv` 或参数化复用 1D lifting 结构实现逆变换。
+- [ ] 新增 `rtl/idwt_2d_frame.sv`，按列逆变换再行逆变换恢复图像。
+- [ ] 新增 VCS testbench，读取 DWT 四子带并比较恢复图像。
+- [ ] 新增 DC wrapper，确认 IDWT RTL 可综合。
+
+建议验收命令：
+
+```bash
+python3 -m unittest discover -s sw
+make -C sim clean run_idwt_2d
+make -C syn/dc clean synth_idwt_2d check_no_ver318
+```
+
+阶段 K 通过标准：
+
+```text
+软件 2D 正反变换逐点重构
+RTL IDWT 输出逐点等于原始 input.hex
+DC IDWT wrapper 完成 compile
+```
+
+### 阶段 L：多级 2D DWT
+
+- [ ] 软件模型支持 `levels=2`，只对上一级 `LL` 继续分解。
+- [ ] 向量生成脚本输出多级子带 meta，明确每一级 `LL/LH/HL/HH` 尺寸和 packed 顺序。
+- [ ] RTL 增加 `cfg_levels`，第一阶段只要求 `LEVELS_MAX=2`。
+- [ ] frame-based RTL 复用现有 2D DWT datapath，对 `LL1` 区域执行第二级分解。
+- [ ] testbench 检查每一级输出数量、顺序和数据。
+- [ ] DC wrapper 固定 `LEVELS_MAX=2`，记录面积和时序变化。
+
+建议验收命令：
+
+```bash
+python3 sw/gen_vectors.py --out sw/vectors --cases multilevel --seed 1
+make -C sim clean run_2d_multilevel
+make -C syn/dc clean synth_2d_multilevel check_no_ver318
+```
+
+阶段 L 通过标准：
+
+```text
+2-level VCS 输出与 golden vector 一致
+一级模式仍保持原有 regression PASS
+DC compile 完成并记录面积增长
+```
+
+### 阶段 M：line-based 低缓存架构探索
+
+- [ ] 新建 `rtl/dwt_2d_line.sv`，保留与 `dwt_2d_frame` 相同的配置和输出语义。
+- [ ] 行方向使用小窗口寄存器和行缓冲，不再保存完整输入帧。
+- [ ] 列方向使用低频/高频行缓冲，明确奇数高度 flush 规则。
+- [ ] 输出仍按 `LL -> LH -> HL -> HH`，若内部流式顺序不同，需要 writer 缓冲重排。
+- [ ] 与 frame-based golden 输出逐点对齐。
+- [ ] DC 对比 frame-based 与 line-based 的寄存器数量和面积。
+
+建议验收命令：
+
+```bash
+make -C sim clean run_2d_line_vectors
+make -C syn/dc clean synth_2d_line check_no_ver318
+```
+
+阶段 M 通过标准：
+
+```text
+line-based VCS vector regression PASS
+DC sequential cell count 相比同尺寸 frame-based 明显下降
+记录新增控制复杂度和残留风险
+```
+
+### 阶段 N：CDF 9/7 定点前端版本
+
+- [ ] 在软件模型中新增 fixed-point CDF 9/7，明确 Q 格式、舍入、饱和或截断规则。
+- [ ] 生成 9/7 专用 golden vector，并记录允许误差。
+- [ ] RTL 实现常数乘法版本，优先使用 shift-add 或综合器常数乘优化。
+- [ ] VCS testbench 支持逐点误差阈值比较，而不是严格整数相等。
+- [ ] DC wrapper 记录乘法器/常数乘逻辑面积和 critical path。
+
+建议验收命令：
+
+```bash
+python3 -m unittest discover -s sw
+make -C sim clean run_2d_97_vectors
+make -C syn/dc clean synth_2d_97 check_no_ver318
+```
+
+阶段 N 通过标准：
+
+```text
+软件 fixed-point 9/7 输出稳定可复现
+RTL 输出误差不超过 meta 中记录的阈值
+DC compile 完成并记录面积/时序
+```
+
 ## 9. 里程碑和验收
 
 | 里程碑 | 产物 | 验收标准 |
@@ -790,7 +1070,15 @@ syn/reports/dwt_2d_frame_syn_top.mapped.sdc
 | M3 | 2D frame-based RTL | VCS 2D 回归 PASS |
 | M4 | DC 综合脚本 | `check_design/link/compile` 完成并生成报告 |
 | M5 | DC warning 清理 | `check_no_ver318` PASS，VCS/DC 回归保持 PASS |
-| M6 | 实现报告 | 汇总仿真、面积、时序、问题和下一步 |
+| M6 | Vector-driven VCS | 自动读取 `sw/vectors` 并完成多 case 回归 |
+| M7 | 参数化 DC 矩阵 | 小/中尺寸 wrapper 均完成前端综合并生成对比报告 |
+| M8 | 顶层协议封装 | `dwt_top` 正常/异常流 VCS PASS，DC top compile PASS |
+| M9 | 模块化 frame RTL | 拆分后 directed/vector regression PASS，DC 无新增严重问题 |
+| M10 | IDWT | 正反变换链路 VCS PASS，IDWT DC compile PASS |
+| M11 | 多级 DWT | 2-level golden vector VCS PASS，DC compile PASS |
+| M12 | Line-based | 与 frame-based 输出一致，DC 资源趋势改善 |
+| M13 | CDF 9/7 | fixed-point 误差阈值内，VCS/DC 前端通过 |
+| M14 | 实现报告 | 汇总仿真、面积、时序、问题和下一步 |
 
 每个里程碑完成后建议记录：
 
@@ -816,18 +1104,30 @@ PASS/FAIL 摘要
 | timing violation | DC timing failed | 记录路径，后续增加 pipeline 或拆分状态 |
 | VCS/Verdi 环境差异 | 波形 dump 失败 | dump 默认关闭，只保留日志比对 |
 
-## 11. 后续扩展路线
+## 11. 扩展优先级和边界
 
-一级 frame-based 5/3 版本通过后，再考虑：
+后续扩展建议按风险从低到高推进：
 
-1. 增加 IDWT，用于端到端无损重构验证。
-2. 增加多级 DWT，只对上一级 `LL` 继续分解。
-3. 将 frame memory 替换为 SRAM wrapper。
-4. 设计 line-based 流式架构，降低整帧缓存。
-5. 增加 CDF 9/7 定点版本，用于有损压缩质量评估。
-6. 补充形式等价、门级仿真和后端实现流程。
+| 优先级 | 阶段 | 原因 |
+|---:|---|---|
+| 1 | G：自动读取 golden vector | 直接提升验证覆盖，复用已有 `sw/vectors` |
+| 2 | H：参数规模扩展和 DC wrapper 矩阵 | 暴露奇数尺寸和寄存器数组规模问题 |
+| 3 | I：`dwt_top` 顶层协议封装 | 补齐真实模块入口和错误流检查 |
+| 4 | J：模块化拆分 | 降低 `dwt_2d_frame.sv` 后续维护复杂度 |
+| 5 | K：IDWT | 建立正反链路，验证无损整数变换 |
+| 6 | L：多级 DWT | 在一级 DWT 稳定后扩展功能 |
+| 7 | M：line-based | 面向真实硬件资源优化，设计风险最高 |
+| 8 | N：CDF 9/7 | 引入定点乘法和误差模型，需单独稳定规格 |
 
-## 12. 第一版执行命令草案
+本项目继续保持前端边界：
+
+- VCS 是功能正确性验收入口。
+- DC + Nangate45 是可综合性和基础 PPA 趋势入口。
+- 不引入后端时钟树、版图、寄生、门级后仿和 signoff。
+- `64x64` 及更大尺寸的 DC compile 只有在 line-based 或 memory wrapper 后才作为硬指标。
+- frame-based 寄存器数组版本的大尺寸 area 只作为趋势参考，不作为芯片面积估计。
+
+## 12. 执行命令索引
 
 软件阶段：
 
@@ -852,4 +1152,37 @@ make -C syn/dc synth
 make -C syn/dc check_no_ver318
 ```
 
-这些命令是当前工程已实现的主要入口；若迁移环境中的 Nangate45 DB 路径不同，可在运行 DC 前先设置 `NANGATE45_DB`。
+后续阶段目标命令：
+
+```bash
+# 阶段 G
+make -C sim run_2d_vectors CASE=../sw/vectors/case_002_random_8x8
+make -C sim regression_vectors
+
+# 阶段 H
+make -C syn/dc synth_5x3
+make -C syn/dc synth_17x15
+make -C syn/dc synth_matrix
+
+# 阶段 I
+make -C sim run_top
+make -C syn/dc synth_top
+
+# 阶段 K
+make -C sim run_idwt_2d
+make -C syn/dc synth_idwt_2d
+
+# 阶段 L
+make -C sim run_2d_multilevel
+make -C syn/dc synth_2d_multilevel
+
+# 阶段 M
+make -C sim run_2d_line_vectors
+make -C syn/dc synth_2d_line
+
+# 阶段 N
+make -C sim run_2d_97_vectors
+make -C syn/dc synth_2d_97
+```
+
+这些后续命令在对应阶段实现前作为目标接口记录。已实现命令必须保持可运行；若迁移环境中的 Nangate45 DB 路径不同，可在运行 DC 前先设置 `NANGATE45_DB`。
