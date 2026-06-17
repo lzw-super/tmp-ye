@@ -6,7 +6,7 @@ COMPILE_MODE ?= ultra
 EXTRA_RTL ?=
 LOG      ?= ../reports/$(TOP).dc.log
 
-.PHONY: synth synth_5x3 synth_17x15 synth_top synth_idwt_2d synth_2d_multilevel synth_2d_line synth_matrix check_no_ver318 clean
+.PHONY: synth synth_5x3 synth_17x15 synth_top synth_idwt_2d synth_2d_multilevel synth_2d_line synth_2d_97 synth_matrix check_no_ver318 clean
 
 synth:
 	mkdir -p ../reports
@@ -29,6 +29,9 @@ synth_2d_multilevel:
 
 synth_2d_line:
 	$(MAKE) synth TOP=dwt_2d_line_syn_top SYN_TOP_FILE=dwt_2d_line_syn_top.sv EXTRA_RTL=rtl/dwt_2d_line.sv COMPILE_MODE=ultra
+
+synth_2d_97:
+	$(MAKE) synth TOP=dwt_2d_97_syn_top SYN_TOP_FILE=dwt_2d_97_syn_top.sv EXTRA_RTL=rtl/dwt_2d_97_frame.sv COMPILE_MODE=ultra
 
 synth_matrix: clean
 	$(MAKE) synth_5x3

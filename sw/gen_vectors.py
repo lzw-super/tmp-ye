@@ -7,6 +7,7 @@ import random
 from pathlib import Path
 
 from dwt53_model import write_case_vectors, write_multilevel_case_vectors
+from dwt97_model import write_case_vectors97
 
 
 def image_zero(width, height):
@@ -77,7 +78,17 @@ def generate_cases(out_dir, cases="basic,random,odd", seed=1):
             ]
         )
 
-    unknown = selected - {"basic", "random", "odd", "multilevel"}
+    if "cdf97" in selected:
+        specs.extend(
+            [
+                ("dwt97_zero_8x8", image_zero(8, 8), "cdf97"),
+                ("dwt97_checker_9x7", image_checker(9, 7), "cdf97"),
+                ("dwt97_random_8x8", image_random(8, 8, rng), "cdf97"),
+                ("dwt97_ramp_17x15", image_ramp_x(17, 15), "cdf97"),
+            ]
+        )
+
+    unknown = selected - {"basic", "random", "odd", "multilevel", "cdf97"}
     if unknown:
         raise ValueError(f"unknown case group(s): {', '.join(sorted(unknown))}")
 
@@ -89,7 +100,9 @@ def generate_cases(out_dir, cases="basic,random,odd", seed=1):
         else:
             name, image, levels = spec
         case_name = f"case_{index:03d}_{name}"
-        if levels == 1:
+        if levels == "cdf97":
+            write_case_vectors97(image=image, out_dir=out_dir, case_name=case_name)
+        elif levels == 1:
             write_case_vectors(image=image, out_dir=out_dir, case_name=case_name)
         else:
             write_multilevel_case_vectors(image=image, out_dir=out_dir, case_name=case_name, levels=levels)

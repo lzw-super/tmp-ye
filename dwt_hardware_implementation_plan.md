@@ -33,6 +33,7 @@
   -> IDWT 软件/RTL 反变换 + VCS/DC 前端验证
   -> 2-level DWT 软件/vector/RTL wrapper + VCS/DC 前端验证
   -> line-based row-cache DWT + VCS/DC 前端验证
+  -> CDF 9/7 fixed-point 软件/vector/RTL + VCS/DC 前端验证
 ```
 
 后续扩展仍然限定在前端验证范围内：
@@ -53,9 +54,9 @@
 | V6 | IDWT 软件和 RTL 反变换 | `IDWT(DWT(x)) == x`，正反链路 VCS PASS |
 | V7 | 多级 DWT | 2-level `LL` 递归分解与 golden model 一致 |
 | V8 | line-based 低缓存架构 | 与 frame-based/golden 输出一致，逐步降低 frame buffer 资源 |
-| V9 | CDF 9/7 定点版本 | 固定位宽误差在软件模型约束内，VCS/DC 前端通过 |
+| V9 | CDF 9/7 定点版本 | Q2.14 定点模型逐点对齐，VCS/DC 前端通过 |
 
-截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版，后续可继续推进 M2 列向 line-buffer/存储端口化。
+截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版；V9 已完成 Q2.14 CDF 9/7 fixed-point 前端闭环。后续可继续推进 M2 列向 line-buffer/存储端口化，或对 9/7 常数乘增加流水线/shift-add 优化。
 
 仍不作为本项目前端阶段目标：
 
@@ -84,6 +85,7 @@
 │   ├── dwt_1d_53.sv
 │   ├── dwt_2d_frame.sv
 │   ├── dwt_2d_line.sv
+│   ├── dwt_2d_97_frame.sv
 │   ├── dwt_frame_mem.sv
 │   └── dwt_subband_writer.sv
 ├── tb/
@@ -92,6 +94,7 @@
 │   ├── tb_dwt_2d_frame.sv
 │   ├── tb_dwt_2d_vectors.sv
 │   ├── tb_dwt_2d_line_vectors.sv
+│   ├── tb_dwt_2d_97_vectors.sv
 │   └── tb_dwt_top.sv
 ├── sim/
 │   ├── filelist.f
@@ -1386,11 +1389,76 @@ DC sequential cell count 相比同尺寸 frame-based 下降
 
 ### 阶段 N：CDF 9/7 定点前端版本
 
-- [ ] 在软件模型中新增 fixed-point CDF 9/7，明确 Q 格式、舍入、饱和或截断规则。
-- [ ] 生成 9/7 专用 golden vector，并记录允许误差。
-- [ ] RTL 实现常数乘法版本，优先使用 shift-add 或综合器常数乘优化。
-- [ ] VCS testbench 支持逐点误差阈值比较，而不是严格整数相等。
-- [ ] DC wrapper 记录乘法器/常数乘逻辑面积和 critical path。
+阶段 N 已完成一个前端可验证的 Q2.14 fixed-point CDF 9/7 版本。当前版本的目标是软硬件确定性一致和可综合性验证，暂不做浮点参考 PSNR/SSIM 质量评估。
+
+- [x] 在软件模型中新增 fixed-point CDF 9/7，固定 Q 格式、舍入和截断规则。
+- [x] 生成 9/7 专用 golden vector，并在 meta 中记录 `WAVELET/COEF_FRAC/ROUNDING/WORK_W`。
+- [x] RTL 实现常数乘法 frame-based 版本，复用现有 `dwt_subband_writer` 输出顺序。
+- [x] VCS testbench 对 fixed-point golden 做逐点严格一致比较；当前固定点 golden 与 RTL 的允许误差为 0。
+- [x] DC wrapper 记录常数乘逻辑面积和 critical path。
+
+阶段 N 定点规格：
+
+| 项目 | 当前 N 阶段约定 |
+|---|---|
+| 小波 | CDF 9/7 lifting |
+| 系数格式 | Q2.14，`COEF_FRAC=14` |
+| `alpha` | `-25987`，约等于 `-1.586134342` |
+| `beta` | `-868`，约等于 `-0.05298011854` |
+| `gamma` | `14466`，约等于 `0.8829110762` |
+| `delta` | `7266`，约等于 `0.4435068522` |
+| `K` | `18835`，约等于 `1.149604398` |
+| `K_INV` | `14252`，约等于 `1 / K` |
+| 乘法舍入 | `signed_round_to_nearest`：正数加 `2^(F-1)`，负数加 `2^(F-1)-1` 后算术右移 |
+| 中间/输出策略 | 每次 lifting 常数乘后回到整数工作位宽；当前 RTL `OUT_W=16`，最终按低 `OUT_W` bit 截断 |
+| 边界 | split 后 `S/D` 序列端点重复 |
+| 输出顺序 | `LL -> LH -> HL -> HH`，带 `out_band` |
+
+阶段 N 新增/修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `sw/dwt97_model.py` | Q2.14 CDF 9/7 软件 golden model、self-test 和 vector writer。 |
+| `sw/test_dwt97_model.py` | 覆盖 Q 常数、signed rounding、小尺寸 1D/2D golden 例子和 vector meta/hex 输出。 |
+| `sw/gen_vectors.py`、`sw/test_gen_vectors.py` | 新增 `--cases cdf97`，生成 9/7 专用 vector case。 |
+| `sw/vectors/case_000..003_dwt97_*` | 9/7 golden vectors，覆盖 zero 8x8、checker 9x7、random 8x8、ramp 17x15。 |
+| `rtl/dwt_2d_97_frame.sv` | frame-based 9/7 正变换 RTL，行/列均执行 P1/U1/P2/U2/scale。 |
+| `tb/tb_dwt_2d_97_vectors.sv` | 读取 9/7 vector list，按 `out_data/out_band` 逐点严格比较。 |
+| `sim/filelist_2d_97.f`、`sim/vector_cases_97.txt`、`sim/Makefile` | 新增 `run_2d_97_vectors` VCS 目标。 |
+| `syn/dc/dwt_2d_97_syn_top.sv`、`syn/dc/Makefile` | 新增 `synth_2d_97` DC 目标。 |
+
+阶段 N 软件/VCS 验证记录：
+
+```text
+python3 -m unittest discover -s sw
+Ran 19 tests ... OK
+
+python3 sw/dwt97_model.py --self-test
+PASS: dwt97_model self-test
+
+make -C sim clean run_2d_97_vectors
+[CASE] ../sw/vectors/case_000_dwt97_zero_8x8 width=8 height=8
+[CASE] ../sw/vectors/case_001_dwt97_checker_9x7 width=9 height=7
+[CASE] ../sw/vectors/case_002_dwt97_random_8x8 width=8 height=8
+[CASE] ../sw/vectors/case_003_dwt97_ramp_17x15 width=17 height=15
+[PASS] tb_dwt_2d_97_vectors cases=4 checked=446 mismatches=0
+```
+
+阶段 N DC 结果：
+
+```bash
+make -C syn/dc clean synth_2d_97 check_no_ver318
+```
+
+| top | 参数 | compile | critical path | setup slack | cell area | cells | sequential cells | constraint |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `dwt_2d_97_syn_top` | `MAX_W=5, MAX_H=3, IN/OUT_W=16` | `compile_ultra` | 9.19ns | 0.57ns | 24873.926003 | 12010 | 1710 | 无 violated constraints |
+
+说明：
+
+- 9/7 版本使用多个常数乘法，5x3 小 wrapper 的面积约为同尺寸 5/3 frame baseline 的 2 倍量级，属于预期。
+- 当前 critical path 已接近 10ns 约束，后续若提高频率，应优先对常数乘和 lift_add 路径插入 pipeline，或者将常数乘改为分级 shift-add。
+- 当前 N 阶段只验证正变换 fixed-point RTL 与 fixed-point golden 一致；浮点 9/7 的压缩质量、PSNR/SSIM 和 IDWT 97 不在本阶段范围内。
 
 建议验收命令：
 
@@ -1459,9 +1527,9 @@ PASS/FAIL 摘要
 |---:|---|---|
 | 1 | M2：列向 line-buffer / memory wrapper | M1 已去掉完整输入帧缓存，下一步资源优化重点是 `row_l/row_h/subband` 大数组 |
 | 2 | J/M：frame memory 完整端口化 | 需要与 line-based 或 SRAM wrapper 一起定义多读口/时序边界 |
-| 3 | N：CDF 9/7 | 引入定点乘法和误差模型，需单独稳定规格 |
+| 3 | N2：CDF 9/7 pipeline/质量评估 | N 阶段已完成固定点前端闭环；后续重点是 timing pipeline、shift-add 优化和浮点质量对比 |
 
-已完成的 G/H/I/J/K/L/M1 阶段后续作为回归基线维护，不再列为下一步开发优先级。
+已完成的 G/H/I/J/K/L/M1/N 阶段后续作为回归基线维护，不再列为下一步开发优先级。
 
 本项目继续保持前端边界：
 
@@ -1477,8 +1545,10 @@ PASS/FAIL 摘要
 
 ```bash
 python3 sw/dwt53_model.py --self-test
+python3 sw/dwt97_model.py --self-test
 python3 sw/gen_vectors.py --out sw/vectors --cases basic,random,odd
 python3 sw/gen_vectors.py --out sw/vectors --cases multilevel --seed 1
+python3 sw/gen_vectors.py --out sw/vectors --cases cdf97 --seed 1
 ```
 
 VCS 阶段：
@@ -1494,6 +1564,7 @@ make -C sim run_top
 make -C sim run_idwt_2d
 make -C sim run_2d_multilevel
 make -C sim run_2d_line_vectors
+make -C sim run_2d_97_vectors
 ```
 
 DC 阶段：
@@ -1506,6 +1577,7 @@ make -C syn/dc synth_top
 make -C syn/dc synth_idwt_2d
 make -C syn/dc synth_2d_multilevel
 make -C syn/dc synth_2d_line
+make -C syn/dc synth_2d_97
 make -C syn/dc synth_matrix
 make -C syn/dc check_no_ver318
 ```
@@ -1517,7 +1589,7 @@ make -C syn/dc check_no_ver318
 make -C sim run_2d_line_vectors
 make -C syn/dc synth_2d_line
 
-# 阶段 N
+# 阶段 N2
 make -C sim run_2d_97_vectors
 make -C syn/dc synth_2d_97
 ```

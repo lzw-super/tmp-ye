@@ -23,6 +23,25 @@ class TestGenVectors(unittest.TestCase):
             self.assertIn("HH_HEIGHT=3\n", meta)
             self.assertIn("HH_WIDTH=4\n", meta)
 
+    def test_generate_cdf97_cases_writes_fixed_point_vector_set(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            case_names = generate_cases(Path(tmpdir), cases="cdf97", seed=7)
+
+            self.assertEqual(
+                case_names,
+                [
+                    "case_000_dwt97_zero_8x8",
+                    "case_001_dwt97_checker_9x7",
+                    "case_002_dwt97_random_8x8",
+                    "case_003_dwt97_ramp_17x15",
+                ],
+            )
+            meta = (Path(tmpdir) / "case_002_dwt97_random_8x8_meta.txt").read_text()
+            self.assertIn("WAVELET=CDF97_FIXED\n", meta)
+            self.assertIn("COEF_FRAC=14\n", meta)
+            self.assertIn("WORK_W=16\n", meta)
+            self.assertTrue((Path(tmpdir) / "case_003_dwt97_ramp_17x15_hh_exp.hex").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
