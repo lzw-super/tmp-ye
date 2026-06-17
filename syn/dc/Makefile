@@ -1,18 +1,36 @@
 DC_SHELL ?= dc_shell
 SCRIPT   ?= run_dc.tcl
-LOG      ?= ../reports/dc.log
+TOP      ?= dwt_2d_frame_syn_top
+SYN_TOP_FILE ?= $(TOP).sv
+COMPILE_MODE ?= ultra
+EXTRA_RTL ?=
+LOG      ?= ../reports/$(TOP).dc.log
 
-.PHONY: synth check_no_ver318 clean
+.PHONY: synth synth_5x3 synth_17x15 synth_top synth_matrix check_no_ver318 clean
 
 synth:
 	mkdir -p ../reports
-	$(DC_SHELL) -f $(SCRIPT) | tee $(LOG)
+	SYN_TOP=$(TOP) SYN_TOP_FILE=$(SYN_TOP_FILE) COMPILE_MODE=$(COMPILE_MODE) EXTRA_RTL="$(EXTRA_RTL)" $(DC_SHELL) -f $(SCRIPT) | tee $(LOG)
+
+synth_5x3:
+	$(MAKE) synth TOP=dwt_2d_frame_syn_top SYN_TOP_FILE=dwt_2d_frame_syn_top.sv COMPILE_MODE=ultra
+
+synth_17x15:
+	$(MAKE) synth TOP=dwt_2d_frame_syn_top_17x15 SYN_TOP_FILE=dwt_2d_frame_syn_top_17x15.sv COMPILE_MODE=standard
+
+synth_top:
+	$(MAKE) synth TOP=dwt_top_syn_top SYN_TOP_FILE=dwt_top_syn_top.sv EXTRA_RTL=rtl/dwt_top.sv COMPILE_MODE=standard
+
+synth_matrix: clean
+	$(MAKE) synth_5x3
+	$(MAKE) synth_17x15
+	$(MAKE) synth_top
 
 check_no_ver318:
-	test -f $(LOG)
-	! grep -n "VER-318" $(LOG)
+	ls ../reports/*.dc.log >/dev/null
+	! grep -n "VER-318" ../reports/*.dc.log
 
 clean:
 	rm -rf ../reports/*
 	rm -rf alib-52 default.svf command.log filenames.log filenames_*.log
-	rm -rf *.mr *.pvk *-verilog.pvl *-verilog.syn
+	rm -rf *.db *.mr *.pvk *-verilog.pvl *-verilog.syn

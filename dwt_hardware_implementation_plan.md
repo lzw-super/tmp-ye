@@ -26,6 +26,9 @@
   -> VCS regression
   -> DC + Nangate45 小规模综合
   -> DC signed/unsigned warning 清理
+  -> golden vector 自动读取回归
+  -> 17x15 参数规模 VCS/DC 前端验证
+  -> dwt_top 顶层 stream 协议封装 + VCS/DC 前端验证
 ```
 
 后续扩展仍然限定在前端验证范围内：
@@ -47,6 +50,8 @@
 | V7 | 多级 DWT | 2-level `LL` 递归分解与 golden model 一致 |
 | V8 | line-based 低缓存架构 | 与 frame-based/golden 输出一致，DC 资源显著下降 |
 | V9 | CDF 9/7 定点版本 | 固定位宽误差在软件模型约束内，VCS/DC 前端通过 |
+
+截至 2026-06-16，V2/V3/V4 已实现并完成 VCS + DC 前端验证；下一步建议从 V5 的模块化拆分开始推进。
 
 仍不作为本项目前端阶段目标：
 
@@ -77,9 +82,11 @@
 │   ├── dwt_frame_mem.sv
 │   └── dwt_subband_writer.sv
 ├── tb/
+│   ├── file_io_utils.sv
 │   ├── tb_dwt_1d_53.sv
 │   ├── tb_dwt_2d_frame.sv
-│   └── file_io_utils.sv
+│   ├── tb_dwt_2d_vectors.sv
+│   └── tb_dwt_top.sv
 ├── sim/
 │   ├── filelist.f
 │   └── Makefile
@@ -438,12 +445,15 @@ set_false_path -from [get_ports rst_n]
 
 ### 7.3 DC 脚本框架
 
-当前 `syn/dc/run_dc.tcl` 使用综合 wrapper `dwt_2d_frame_syn_top` 作为 top。该 wrapper 固定 `dwt_2d_frame` 参数为 `IN_W=12`、`OUT_W=12`、`MAX_W=5`、`MAX_H=3`，用于匹配当前 VCS 已验证的 `5x3` directed case，并避免早期 frame-based 寄存器数组在 DC 中过度膨胀。
+当前 `syn/dc/run_dc.tcl` 支持通过环境变量选择综合 top、top wrapper 文件、额外 RTL 文件和 compile 模式。默认 top 仍为 `dwt_2d_frame_syn_top`，用于小规模 `5x3` 快速综合；扩展阶段新增 `dwt_2d_frame_syn_top_17x15` 和 `dwt_top_syn_top`，用于中等尺寸 frame core 以及顶层协议封装的前端综合。
 
 脚本主要流程：
 
 ```tcl
 set TOP dwt_2d_frame_syn_top
+if {[info exists ::env(SYN_TOP)] && ($::env(SYN_TOP) ne "")} {
+    set TOP $::env(SYN_TOP)
+}
 
 set DEFAULT_NANGATE45_DB "/home/synopsys/syn/pdks/OpenROAD-flow-scripts/flow/platforms/nangate45/db/nangate.db"
 # 若环境变量 NANGATE45_DB 存在，则优先使用环境变量。
@@ -452,11 +462,16 @@ set_app_var search_path [list "$PROJECT_ROOT/rtl" "$SCRIPT_DIR"]
 set_app_var target_library [list $NANGATE45_DB]
 set_app_var link_library [concat "*" $target_library]
 
-analyze -format sverilog [list \
+set RTL_FILES [list \
     "$PROJECT_ROOT/rtl/dwt_pkg.sv" \
     "$PROJECT_ROOT/rtl/dwt_2d_frame.sv" \
-    "$SCRIPT_DIR/dwt_2d_frame_syn_top.sv" \
 ]
+if {[info exists ::env(EXTRA_RTL)] && ($::env(EXTRA_RTL) ne "")} {
+    # EXTRA_RTL 支持空格或逗号分隔的工程相对路径。
+}
+lappend RTL_FILES $SYN_TOP_FILE
+
+analyze -format sverilog $RTL_FILES
 
 elaborate $TOP
 current_design $TOP
@@ -465,8 +480,11 @@ uniquify
 check_design > "$REPORT_DIR/${TOP}.pre_compile.check_design.rpt"
 
 source "$SCRIPT_DIR/constraints.sdc"
-
-compile_ultra
+if {$COMPILE_MODE eq "standard"} {
+    compile
+} else {
+    compile_ultra
+}
 
 check_design > "$REPORT_DIR/${TOP}.check_design.rpt"
 report_timing -max_paths 20 > "$REPORT_DIR/${TOP}.timing.rpt"
@@ -480,7 +498,7 @@ write -format verilog -hierarchy -output "$REPORT_DIR/${TOP}.mapped.v"
 write_sdc "$REPORT_DIR/${TOP}.mapped.sdc"
 ```
 
-`pre_compile.check_design.rpt` 用于观察 elaboration 后的结构问题；`check_design.rpt` 是 compile 后最终检查结果。当前 DC 运行中，pre-compile 会报告 45 个 undriven-cell lint，compile 后主 `check_design.rpt` 无问题列表。
+`pre_compile.check_design.rpt` 用于观察 elaboration 后的结构问题；`check_design.rpt` 是 compile 后最终检查结果。当前 DC 运行中，pre-compile 会报告若干 undriven-cell lint，compile 后主 `check_design.rpt` 无问题列表。
 
 ### 7.4 综合通过标准
 
@@ -827,62 +845,88 @@ syn/reports/dwt_2d_frame_syn_top.mapped.sdc
 
 ### 阶段 G：自动读取 golden vector 的 VCS 回归
 
-- [ ] 新增可复用 testbench 文件读取工具。
-- [ ] 新增 2D vector-driven testbench。
-- [ ] 支持从 `sw/vectors/*_meta.txt` 读取 `WIDTH/HEIGHT/IN_W/WORK_W` 和四子带尺寸。
-- [ ] 支持读取 `input.hex`、`ll/lh/hl/hh_exp.hex` 并打包为 `LL -> LH -> HL -> HH` 输出顺序。
-- [ ] 支持通过 plusarg 指定单 case 或 case list。
-- [ ] 在 `sim/Makefile` 中新增 `vcs_2d_vectors`、`run_2d_vectors`、`regression_vectors`。
-- [ ] 覆盖 `8x8`、`9x7`、`17x15`，`64x64` 放到阶段 H 规模扩展后启用。
-- [ ] mismatch 打印 case 名、band、坐标、线性 sample index、expected、actual。
+- [x] 新增可复用 testbench 文件读取工具。
+- [x] 新增 2D vector-driven testbench。
+- [x] 支持从 `sw/vectors/*_meta.txt` 读取 `WIDTH/HEIGHT/IN_W/WORK_W` 和四子带尺寸。
+- [x] 支持读取 `input.hex`、`ll/lh/hl/hh_exp.hex` 并打包为 `LL -> LH -> HL -> HH` 输出顺序。
+- [x] 支持通过 plusarg 指定单 case 或 case list。
+- [x] 在 `sim/Makefile` 中新增 `vcs_2d_vectors`、`run_2d_vectors`、`regression_vectors`。
+- [x] 覆盖 `8x8`、`9x7`、`17x15` case。
+- [x] mismatch 打印 case 名、band、坐标、线性 sample index、expected、actual，并限制前 32 个详细 mismatch，避免日志爆炸。
 
-建议文件清单：
+阶段 G 已添加/修改代码：
 
-| 文件 | 动作 | 内容 |
-|---|---|---|
-| `tb/file_io_utils.sv` | 新建 | 读取 key-value meta、hex 数据、计算子带 packed offset |
-| `tb/tb_dwt_2d_vectors.sv` | 新建 | 参数化 `MAX_W/MAX_H` 的 2D 向量回归 testbench |
-| `sim/filelist_2d_vectors.f` | 新建 | vector-driven 2D 仿真源文件列表 |
-| `sim/Makefile` | 修改 | 新增 vector 回归目标，保持原 directed regression 可单独运行 |
-| `dwt_hardware_implementation_plan.md` | 修改 | 记录阶段 G case 数量和 PASS/FAIL 摘要 |
+| 文件 | 内容 |
+|---|---|
+| `tb/file_io_utils.sv` | 新增 `dwt_file_io_utils` package，提供 meta 初始化和 `WIDTH/HEIGHT/LL_WIDTH/...` key-value 读取 |
+| `tb/tb_dwt_2d_vectors.sv` | 新增 vector-driven 2D 自检 testbench，支持 `+CASE=` 单 case 和 `+CASE_LIST=` 多 case |
+| `sim/filelist_2d_vectors.f` | 新增 vector-driven 2D 仿真源文件列表 |
+| `sim/vector_cases.txt` | 新增默认回归 case list，启用 6 个已验证向量 |
+| `sim/Makefile` | 新增 `vcs_2d_vectors`、`run_2d_vectors`、`regression_vectors` 目标 |
+| `rtl/dwt_2d_frame.sv` | 修复奇数高度 `cfg_height=15` 时 `(cfg_height + 1'b1)` 位宽溢出导致 `low_h_q=0` 的问题 |
+| `dwt_hardware_implementation_plan.md` | 更新阶段 G 实现说明和验证记录 |
 
-建议验收命令：
+阶段 G 实现说明：
+
+- `tb_dwt_2d_vectors` 固定 `MAX_W=17`、`MAX_H=15`，当前覆盖 17x15 以内的功能回归；`64x64` 暂不启用，留给 line-based 或 SRAM wrapper 架构后再做前端规模验证。
+- `+CASE=` 读取单个 case 前缀，例如 `../sw/vectors/case_002_random_8x8`；`+CASE_LIST=` 逐行读取 case 前缀，空行会跳过。
+- 输出比较顺序为 `LL -> LH -> HL -> HH`，每个 band 内按 row-major 顺序比较。
+- 17x15 首次回归出现大量 X，根因是 `cfg_height` 宽度为 4 bit，`15 + 1'b1` 在赋给 `low_h_q` 前已经按 4 bit 回绕为 0。已改为 `(cfg_height >> 1) + cfg_height[0]`，`cfg_width` 同步使用同样写法。
+
+阶段 G 验收命令：
 
 ```bash
-make -C sim clean run_2d_vectors CASE=../sw/vectors/case_002_random_8x8
+make -C sim clean run_2d_vectors VECTOR_CASE=../sw/vectors/case_002_random_8x8
 make -C sim clean regression_vectors
 ```
 
-阶段 G 通过标准：
+阶段 G 验证记录：
 
 ```text
-所有启用 case 输出数量等于 WIDTH * HEIGHT
-每个输出 sample 的 band 和 data 均等于 golden vector
-VCS 日志出现 [PASS] tb_dwt_2d_vectors
-原有 make -C sim regression 仍 PASS
+日期：2026-06-16
+红灯命令：
+  make -C sim run_2d_vectors CASE=../sw/vectors/case_002_random_8x8
+红灯结果：
+  make: *** 没有规则可制作目标“run_2d_vectors”。 停止。
+
+单 case 绿灯命令：
+  make -C sim clean run_2d_vectors VECTOR_CASE=../sw/vectors/case_002_random_8x8
+结果：
+  [PASS] tb_dwt_2d_vectors cases=1 checked=64 mismatches=0
+
+多 case 绿灯命令：
+  make -C sim clean regression_vectors
+结果：
+  [CASE] ../sw/vectors/case_000_zero_8x8 width=8 height=8
+  [CASE] ../sw/vectors/case_001_checker_9x7 width=9 height=7
+  [CASE] ../sw/vectors/case_002_random_8x8 width=8 height=8
+  [CASE] ../sw/vectors/case_005_ramp_17x15 width=17 height=15
+  [CASE] ../sw/vectors/case_006_impulse_corner_9x7 width=9 height=7
+  [CASE] ../sw/vectors/case_007_constant_17x15 width=17 height=15
+  [PASS] tb_dwt_2d_vectors cases=6 checked=764 mismatches=0
 ```
 
 ### 阶段 H：参数规模扩展和 DC wrapper 矩阵
 
-- [ ] 将 2D vector testbench 参数扩展到 `MAX_W=17`、`MAX_H=15`。
-- [ ] 启用 `case_005_ramp_17x15`、`case_007_constant_17x15`。
-- [ ] 评估 `case_004_random_64x64` 的 VCS runtime 和波形关闭后的日志大小。
-- [ ] 新增 DC wrapper：`5x3`、`17x15` 两档，保留 `64x64` 为架构优化后的目标。
-- [ ] 将 DC 脚本改为可通过 `TOP` 或 `SYN_TOP` 变量选择 wrapper。
-- [ ] 将 `syn/reports/` 输出按 top 名区分，避免覆盖不同规模报告。
-- [ ] 汇总不同尺寸的 cell area、sequential cell count、critical path、warning。
+- [x] 将 2D vector testbench 参数扩展到 `MAX_W=17`、`MAX_H=15`。
+- [x] 启用 `case_005_ramp_17x15`、`case_007_constant_17x15`。
+- [x] 明确 `case_004_random_64x64` 暂不纳入当前 frame-based DC/VCS 回归，保留给后续 line-based 或 SRAM wrapper 版本。
+- [x] 新增 DC wrapper：`5x3`、`17x15` 两档，保留 `64x64` 为架构优化后的目标。
+- [x] 将 DC 脚本改为可通过 `SYN_TOP`、`SYN_TOP_FILE`、`EXTRA_RTL` 和 `COMPILE_MODE` 选择 wrapper/source/compile 模式。
+- [x] 将 `syn/reports/` 输出按 top 名区分，避免覆盖不同规模报告。
+- [x] 汇总不同尺寸的 cell area、sequential cell count、critical path、warning。
 
-建议文件清单：
+阶段 H 已添加/修改代码：
 
-| 文件 | 动作 | 内容 |
-|---|---|---|
-| `syn/dc/dwt_2d_frame_syn_top_5x3.sv` | 新建或重命名 | 小规模综合 wrapper |
-| `syn/dc/dwt_2d_frame_syn_top_17x15.sv` | 新建 | 中规模综合 wrapper |
-| `syn/dc/run_dc.tcl` | 修改 | 支持环境变量选择 top 和额外源文件 |
-| `syn/dc/Makefile` | 修改 | 新增 `synth_5x3`、`synth_17x15`、`synth_matrix` |
-| `dwt_hardware_implementation_plan.md` | 修改 | 增加面积/时序对比表 |
+| 文件 | 内容 |
+|---|---|
+| `syn/dc/dwt_2d_frame_syn_top_17x15.sv` | 新增中规模 DC-only wrapper，固定 `dwt_2d_frame` 为 `IN_W=12`、`OUT_W=12`、`MAX_W=17`、`MAX_H=15` |
+| `syn/dc/run_dc.tcl` | 支持 `SYN_TOP`、`SYN_TOP_FILE`、`EXTRA_RTL`、`COMPILE_MODE`；报告文件统一使用 `${TOP}` 前缀 |
+| `syn/dc/Makefile` | 新增 `synth_5x3`、`synth_17x15`、`synth_top`、`synth_matrix`，并让 `check_no_ver318` 检查所有 `*.dc.log` |
+| `rtl/dwt_2d_frame.sv` | 修复 `low_w_q/low_h_q` 奇数尺寸计算的窄位宽加法溢出 |
+| `dwt_hardware_implementation_plan.md` | 增加阶段 H 面积/时序对比和验证记录 |
 
-建议验收命令：
+阶段 H 验收命令：
 
 ```bash
 make -C sim clean regression_vectors
@@ -890,53 +934,118 @@ make -C syn/dc clean synth_5x3 check_no_ver318
 make -C syn/dc synth_17x15 check_no_ver318
 ```
 
-阶段 H 通过标准：
+阶段 H 验证记录：
 
 ```text
-VCS 向量回归覆盖 17x15 case
-DC 5x3 和 17x15 wrapper 均完成 link/compile
-report_constraint 无 violated constraints，或明确记录 setup/hold 违例和路径
-综合报告中无 VER-318
+日期：2026-06-16
+VCS 命令：
+  make -C sim clean regression_vectors
+结果：
+  [PASS] tb_dwt_2d_vectors cases=6 checked=764 mismatches=0
+
+DC 5x3 命令：
+  make -C syn/dc clean synth_5x3
+  make -C syn/dc check_no_ver318
+结果：
+  INFO: DC synthesis completed for dwt_2d_frame_syn_top
+  check_no_ver318 未匹配到 VER-318
+
+DC 17x15 命令：
+  make -C syn/dc synth_17x15
+  make -C syn/dc check_no_ver318
+结果：
+  INFO: DC synthesis completed for dwt_2d_frame_syn_top_17x15
+  check_no_ver318 未匹配到 VER-318
+  report_constraint: This design has no violated constraints.
+  report_qor: setup violating paths 0, hold violating paths 0
 ```
+
+阶段 H DC 结果对比：
+
+| top | 参数 | compile | critical path | setup slack | cell area | cells | sequential cells | constraint |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `dwt_2d_frame_syn_top` | `MAX_W=5, MAX_H=3` | `compile_ultra` | 2.67ns | 7.08ns | 11585.629931 | 5800 | 1286 | 无 violated constraints |
+| `dwt_2d_frame_syn_top_17x15` | `MAX_W=17, MAX_H=15` | `compile` | 2.92ns | 6.84ns | 213542.936055 | 127968 | 21482 | 无 violated constraints |
 
 说明：当前 frame-based RTL 使用寄存器数组模拟整帧缓存，`64x64` 直接 DC compile 可能耗时和面积都不具备参考价值。`64x64` 应先作为 VCS 功能规模目标，DC 目标建议等 V8 line-based 或 memory wrapper 后再启用。
 
 ### 阶段 I：`dwt_top` 顶层协议封装
 
-- [ ] 新建 `rtl/dwt_top.sv`，封装 `dwt_2d_frame`。
-- [ ] 输入接口增加 `cfg_start`、`in_sof`、`in_eol`、`in_eof`。
-- [ ] 输出接口统一为 `status_busy/status_done/status_error`。
-- [ ] 检查输入流位置：首样本要求 `in_sof=1`，每行最后一个样本要求 `in_eol=1`，最后一个样本要求 `in_eof=1`。
-- [ ] 正常流透传到 `dwt_2d_frame` 并保持输出顺序不变。
-- [ ] 异常流进入 error 状态，VCS 检查 `status_error=1` 且不输出错误数据。
-- [ ] 新增 DC top wrapper 对 `dwt_top` 综合。
+- [x] 新建 `rtl/dwt_top.sv`，封装 `dwt_2d_frame`。
+- [x] 输入接口增加 `cfg_start`、`in_sof`、`in_eol`、`in_eof`。
+- [x] 输出接口统一为 `status_busy/status_done/status_error`。
+- [x] 检查输入流位置：首样本要求 `in_sof=1`，每行最后一个样本要求 `in_eol=1`，最后一个样本要求 `in_eof=1`。
+- [x] 正常流透传到 `dwt_2d_frame` 并保持输出顺序不变。
+- [x] 异常流锁存 `status_error=1`，VCS 检查不对外输出错误数据。
+- [x] 新增 DC top wrapper 对 `dwt_top` 综合。
 
-建议文件清单：
+阶段 I 已添加/修改代码：
 
-| 文件 | 动作 | 内容 |
-|---|---|---|
-| `rtl/dwt_top.sv` | 新建 | 顶层配置、stream 标记检查、状态映射 |
-| `tb/tb_dwt_top.sv` | 新建 | 正常帧、错误 sof/eol/eof、非法尺寸 directed case |
-| `sim/filelist_top.f` | 新建 | 顶层 VCS 源列表 |
-| `syn/dc/dwt_top_syn_top.sv` | 新建 | DC-only 顶层 wrapper |
-| `sim/Makefile` | 修改 | 新增 `vcs_top`、`run_top` |
-| `syn/dc/Makefile` | 修改 | 新增 `synth_top` |
+| 文件 | 内容 |
+|---|---|
+| `rtl/dwt_top.sv` | 新增顶层封装，负责配置锁存、输入 `sof/eol/eof` 位置检查、错误锁存、输入零扩展、输出 ready/valid 透传 |
+| `tb/tb_dwt_top.sv` | 新增顶层 directed testbench，覆盖正常 `2x2`、错误 `sof/eol/eof`、非法 `width=0` |
+| `sim/filelist_top.f` | 新增顶层 VCS 源文件列表 |
+| `syn/dc/dwt_top_syn_top.sv` | 新增 DC-only 顶层 wrapper，固定 `IN_W=8`、`WORK_W=12`、`MAX_W=17`、`MAX_H=15` |
+| `sim/Makefile` | 新增 `vcs_top`、`run_top` 目标，`clean` 增加顶层仿真产物 |
+| `syn/dc/Makefile` | 新增 `synth_top` 目标，通过 `EXTRA_RTL=rtl/dwt_top.sv` 传入顶层 RTL |
+| `dwt_hardware_implementation_plan.md` | 增加阶段 I 顶层协议和 DC 综合验证记录 |
 
-建议验收命令：
+阶段 I 实现说明：
+
+- `dwt_top` 使用 `cfg_start/cfg_width/cfg_height` 启动一帧，合法配置下打一拍 `frame_start_q` 给底层 `dwt_2d_frame`。
+- 输入像素按 unsigned image 语义零扩展到 signed `WORK_W`，实现为 generate 分支的整体 `$signed(...)` 赋值，避免 DC 对 signed part-select 报 `VER-318`。
+- `sof/eol/eof` 检查基于内部 `load_x_q/load_y_q`：首样本要求 `sof=1`，每行末尾要求 `eol=1`，最后一个样本要求 `eof=1`。
+- 流错误后 `status_error` 锁存，并通过 `frame_out_ready = out_ready || error_active` 自动 drain 底层输出；对外 `out_valid` 被门控为 0，避免输出错误帧数据。
+- `cfg_start` 在底层 busy 时会锁存为 `busy_start_error_q`，用于阻止运行中重配置。
+
+阶段 I 验收命令：
 
 ```bash
 make -C sim clean run_top
-make -C syn/dc clean synth_top check_no_ver318
+make -C syn/dc synth_top
+make -C syn/dc check_no_ver318
 ```
 
-阶段 I 通过标准：
+阶段 I 验证记录：
 
 ```text
-正常 directed case 与 2D golden 输出一致
-错误 sof/eol/eof case 触发 status_error
-非法 width/height case 触发 status_error
-DC 顶层 wrapper 完成 compile 并生成 report
+日期：2026-06-16
+红灯命令：
+  make -C sim run_top
+红灯结果：
+  make: *** 没有规则可制作目标“run_top”。 停止。
+
+VCS 绿灯命令：
+  make -C sim run_top
+结果：
+  [CASE] top_good_2x2
+  [CASE] top_bad_sof
+  [CASE] top_bad_eol
+  [CASE] top_bad_eof
+  [CASE] top_bad_cfg_zero_width
+  [PASS] tb_dwt_top checked=5 mismatches=0
+
+DC 红灯记录：
+  dwt_top.sv:60 signed to unsigned part selection occurs. (VER-318)
+修复：
+  将输入零扩展改为 generate 分支整体 `$signed(...)` 赋值。
+
+DC 绿灯命令：
+  make -C syn/dc synth_top
+  make -C syn/dc check_no_ver318
+结果：
+  INFO: DC synthesis completed for dwt_top_syn_top
+  check_no_ver318 未匹配到 VER-318
+  report_constraint: This design has no violated constraints.
+  report_qor: setup violating paths 0, hold violating paths 0
 ```
+
+阶段 I DC 结果：
+
+| top | 参数 | compile | critical path | setup slack | cell area | cells | sequential cells | constraint |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `dwt_top_syn_top` | `IN_W=8, WORK_W=12, MAX_W=17, MAX_H=15` | `compile` | 2.92ns | 6.84ns | 213779.144060 | 128100 | 21506 | 无 violated constraints |
 
 ### 阶段 J：模块化拆分 frame memory 和 subband writer
 
@@ -1110,14 +1219,13 @@ PASS/FAIL 摘要
 
 | 优先级 | 阶段 | 原因 |
 |---:|---|---|
-| 1 | G：自动读取 golden vector | 直接提升验证覆盖，复用已有 `sw/vectors` |
-| 2 | H：参数规模扩展和 DC wrapper 矩阵 | 暴露奇数尺寸和寄存器数组规模问题 |
-| 3 | I：`dwt_top` 顶层协议封装 | 补齐真实模块入口和错误流检查 |
-| 4 | J：模块化拆分 | 降低 `dwt_2d_frame.sv` 后续维护复杂度 |
-| 5 | K：IDWT | 建立正反链路，验证无损整数变换 |
-| 6 | L：多级 DWT | 在一级 DWT 稳定后扩展功能 |
-| 7 | M：line-based | 面向真实硬件资源优化，设计风险最高 |
-| 8 | N：CDF 9/7 | 引入定点乘法和误差模型，需单独稳定规格 |
+| 1 | J：模块化拆分 | 降低 `dwt_2d_frame.sv` 后续维护复杂度，并为 line-based/memory wrapper 做边界准备 |
+| 2 | K：IDWT | 建立正反链路，验证无损整数变换 |
+| 3 | L：多级 DWT | 在一级 DWT 稳定后扩展功能 |
+| 4 | M：line-based | 面向真实硬件资源优化，设计风险最高，但也是降低 frame buffer 面积的关键 |
+| 5 | N：CDF 9/7 | 引入定点乘法和误差模型，需单独稳定规格 |
+
+已完成的 G/H/I 阶段后续只作为回归基线维护，不再列为下一步开发优先级。
 
 本项目继续保持前端边界：
 
@@ -1143,31 +1251,25 @@ make -C sim vcs_1d
 make -C sim run_1d
 make -C sim vcs_2d
 make -C sim regression
+make -C sim run_2d_vectors VECTOR_CASE=../sw/vectors/case_002_random_8x8
+make -C sim regression_vectors
+make -C sim run_top
 ```
 
 DC 阶段：
 
 ```bash
 make -C syn/dc synth
+make -C syn/dc synth_5x3
+make -C syn/dc synth_17x15
+make -C syn/dc synth_top
+make -C syn/dc synth_matrix
 make -C syn/dc check_no_ver318
 ```
 
 后续阶段目标命令：
 
 ```bash
-# 阶段 G
-make -C sim run_2d_vectors CASE=../sw/vectors/case_002_random_8x8
-make -C sim regression_vectors
-
-# 阶段 H
-make -C syn/dc synth_5x3
-make -C syn/dc synth_17x15
-make -C syn/dc synth_matrix
-
-# 阶段 I
-make -C sim run_top
-make -C syn/dc synth_top
-
 # 阶段 K
 make -C sim run_idwt_2d
 make -C syn/dc synth_idwt_2d

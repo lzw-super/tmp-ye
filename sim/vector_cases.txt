@@ -1,0 +1,6 @@
+../sw/vectors/case_000_zero_8x8
+../sw/vectors/case_001_checker_9x7
+../sw/vectors/case_002_random_8x8
+../sw/vectors/case_005_ramp_17x15
+../sw/vectors/case_006_impulse_corner_9x7
+../sw/vectors/case_007_constant_17x15

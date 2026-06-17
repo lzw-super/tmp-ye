@@ -126,9 +126,9 @@ module dwt_2d_frame #(
         begin
             width_q <= cfg_width;
             height_q <= cfg_height;
-            low_w_q <= (cfg_width + 1'b1) >> 1;
+            low_w_q <= (cfg_width >> 1) + cfg_width[0];
             high_w_q <= cfg_width >> 1;
-            low_h_q <= (cfg_height + 1'b1) >> 1;
+            low_h_q <= (cfg_height >> 1) + cfg_height[0];
             high_h_q <= cfg_height >> 1;
             reset_counters();
             state_q <= ST_LOAD;

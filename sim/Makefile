@@ -12,6 +12,18 @@ FILELIST_2D = filelist_2d.f
 SIMV_2D = simv_2d
 LOG_2D_COMPILE = compile_2d.log
 LOG_2D_RUN = run_2d.log
+TOP_2D_VECTORS = tb_dwt_2d_vectors
+FILELIST_2D_VECTORS = filelist_2d_vectors.f
+SIMV_2D_VECTORS = simv_2d_vectors
+LOG_2D_VECTORS_COMPILE = compile_2d_vectors.log
+LOG_2D_VECTORS_RUN = run_2d_vectors.log
+TOP_DWT_TOP = tb_dwt_top
+FILELIST_TOP = filelist_top.f
+SIMV_TOP = simv_top
+LOG_TOP_COMPILE = compile_top.log
+LOG_TOP_RUN = run_top.log
+VECTOR_CASE ?= ../sw/vectors/case_002_random_8x8
+VECTOR_CASE_LIST ?= vector_cases.txt
 
 VCS_COMPILE_OPTS = \
 	-full64 \
@@ -21,7 +33,7 @@ VCS_COMPILE_OPTS = \
 	-debug_acc+all \
 	-kdb
 
-.PHONY: all vcs_1d run_1d vcs_2d run_2d regression list clean
+.PHONY: all vcs_1d run_1d vcs_2d run_2d vcs_2d_vectors run_2d_vectors vcs_top run_top regression regression_vectors list clean
 
 all: regression
 
@@ -43,11 +55,26 @@ vcs_2d: pthread_yield_shim.o
 run_2d: vcs_2d
 	./$(SIMV_2D) -l $(LOG_2D_RUN)
 
+vcs_2d_vectors: pthread_yield_shim.o
+	$(VCS) $(VCS_COMPILE_OPTS) -l $(LOG_2D_VECTORS_COMPILE) -top $(TOP_2D_VECTORS) -f $(FILELIST_2D_VECTORS) pthread_yield_shim.o -o $(SIMV_2D_VECTORS)
+
+run_2d_vectors: vcs_2d_vectors
+	./$(SIMV_2D_VECTORS) +CASE=$(VECTOR_CASE) -l $(LOG_2D_VECTORS_RUN)
+
 regression:
 	$(MAKE) clean
 	$(MAKE) run_1d
 	$(MAKE) clean
 	$(MAKE) run_2d
 
+regression_vectors: vcs_2d_vectors
+	./$(SIMV_2D_VECTORS) +CASE_LIST=$(VECTOR_CASE_LIST) -l $(LOG_2D_VECTORS_RUN)
+
+vcs_top: pthread_yield_shim.o
+	$(VCS) $(VCS_COMPILE_OPTS) -l $(LOG_TOP_COMPILE) -top $(TOP_DWT_TOP) -f $(FILELIST_TOP) pthread_yield_shim.o -o $(SIMV_TOP)
+
+run_top: vcs_top
+	./$(SIMV_TOP) -l $(LOG_TOP_RUN)
+
 clean:
-	rm -rf csrc simv simv.daidir simv_1d simv_1d.daidir simv_2d simv_2d.daidir ucli.key *.log *.vpd *.fsdb *.key DVEfiles verdiLog novas.* *.o
+	rm -rf csrc simv simv.daidir simv_1d simv_1d.daidir simv_2d simv_2d.daidir simv_2d_vectors simv_2d_vectors.daidir simv_top simv_top.daidir ucli.key *.log *.vpd *.fsdb *.key DVEfiles verdiLog novas.* *.o
