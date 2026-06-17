@@ -44,6 +44,8 @@ module dwt_2d_97_frame #(
         ST_IDLE,
         ST_LOAD,
         ST_ROW_SPLIT,
+        ST_MUL,
+        ST_WRITE,
         ST_ROW_P1,
         ST_ROW_U1,
         ST_ROW_P2,
@@ -68,7 +70,29 @@ module dwt_2d_97_frame #(
         ST_DONE
     } state_e;
 
+    typedef enum logic [4:0] {
+        OP_ROW_P1,
+        OP_ROW_U1,
+        OP_ROW_P2,
+        OP_ROW_U2,
+        OP_ROW_SCALE_L,
+        OP_ROW_SCALE_H,
+        OP_COL_L_P1,
+        OP_COL_L_U1,
+        OP_COL_L_P2,
+        OP_COL_L_U2,
+        OP_COL_L_SCALE_LL,
+        OP_COL_L_SCALE_LH,
+        OP_COL_H_P1,
+        OP_COL_H_U1,
+        OP_COL_H_P2,
+        OP_COL_H_U2,
+        OP_COL_H_SCALE_HL,
+        OP_COL_H_SCALE_HH
+    } op_e;
+
     state_e state_q;
+    op_e op_q;
 
     logic [X_W-1:0] width_q;
     logic [Y_W-1:0] height_q;
@@ -95,6 +119,11 @@ module dwt_2d_97_frame #(
     logic signed [OUT_W-1:0] lh_mem [0:MAX_H-1][0:MAX_W-1];
     logic signed [OUT_W-1:0] hl_mem [0:MAX_H-1][0:MAX_W-1];
     logic signed [OUT_W-1:0] hh_mem [0:MAX_H-1][0:MAX_W-1];
+
+    logic signed [OUT_W-1:0] pipe_base_q;
+    logic signed [OUT_W-1:0] pipe_product_q;
+    logic signed [CALC_W-1:0] pipe_value_q;
+    logic signed [COEF_W-1:0] pipe_coef_q;
 
     function automatic logic signed [CALC_W-1:0] sx(input logic signed [OUT_W-1:0] value);
         sx = $signed({{(CALC_W-OUT_W){value[OUT_W-1]}}, value});
@@ -123,12 +152,16 @@ module dwt_2d_97_frame #(
         end
     endfunction
 
-    function automatic logic signed [OUT_W-1:0] lift_add(
-        input logic signed [OUT_W-1:0] value,
-        input logic signed [CALC_W-1:0] sum,
-        input logic signed [COEF_W-1:0] coef
-    );
-        lift_add = resize_to_out(sx(value) + sx(mul_q14(sum, coef)));
+    function automatic logic is_scale_op(input op_e op);
+        case (op)
+            OP_ROW_SCALE_L,
+            OP_ROW_SCALE_H,
+            OP_COL_L_SCALE_LL,
+            OP_COL_L_SCALE_LH,
+            OP_COL_H_SCALE_HL,
+            OP_COL_H_SCALE_HH: is_scale_op = 1'b1;
+            default: is_scale_op = 1'b0;
+        endcase
     endfunction
 
     assign in_ready = (state_q == ST_LOAD);
@@ -236,6 +269,21 @@ module dwt_2d_97_frame #(
         end
     endtask
 
+    task automatic start_pipe_op(
+        input op_e op,
+        input logic signed [OUT_W-1:0] base,
+        input logic signed [CALC_W-1:0] value,
+        input logic signed [COEF_W-1:0] coef
+    );
+        begin
+            op_q <= op;
+            pipe_base_q <= base;
+            pipe_value_q <= value;
+            pipe_coef_q <= coef;
+            state_q <= ST_MUL;
+        end
+    endtask
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state_q <= ST_IDLE;
@@ -245,6 +293,11 @@ module dwt_2d_97_frame #(
             high_w_q <= '0;
             low_h_q <= '0;
             high_h_q <= '0;
+            op_q <= OP_ROW_P1;
+            pipe_base_q <= '0;
+            pipe_product_q <= '0;
+            pipe_value_q <= '0;
+            pipe_coef_q <= '0;
             x_q <= '0;
             y_q <= '0;
             writer_start_q <= 1'b0;
@@ -287,13 +340,149 @@ module dwt_2d_97_frame #(
                     end
                 end
 
+                ST_MUL: begin
+                    pipe_product_q <= mul_q14(pipe_value_q, pipe_coef_q);
+                    state_q <= ST_WRITE;
+                end
+
+                ST_WRITE: begin
+                    logic signed [OUT_W-1:0] write_value;
+                    write_value = is_scale_op(op_q) ? pipe_product_q : resize_to_out(sx(pipe_base_q) + sx(pipe_product_q));
+                    case (op_q)
+                        OP_ROW_P1: begin
+                            row_h_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_ROW_P1;
+                            advance_xy(high_w_q, height_q, ST_ROW_U1);
+                        end
+                        OP_ROW_U1: begin
+                            row_l_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_ROW_U1;
+                            advance_xy(low_w_q, height_q, ST_ROW_P2);
+                        end
+                        OP_ROW_P2: begin
+                            row_h_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_ROW_P2;
+                            advance_xy(high_w_q, height_q, ST_ROW_U2);
+                        end
+                        OP_ROW_U2: begin
+                            row_l_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_ROW_U2;
+                            advance_xy(low_w_q, height_q, ST_ROW_SCALE_L);
+                        end
+                        OP_ROW_SCALE_L: begin
+                            row_l_mem[y_q][x_q] <= write_value;
+                            if ((x_q == (low_w_q - 1'b1)) && (y_q == (height_q - 1'b1))) begin
+                                x_q <= '0;
+                                y_q <= '0;
+                                state_q <= (high_w_q == '0) ? ST_COL_L_SPLIT : ST_ROW_SCALE_H;
+                            end else begin
+                                state_q <= ST_ROW_SCALE_L;
+                                advance_xy(low_w_q, height_q, ST_ROW_SCALE_H);
+                            end
+                        end
+                        OP_ROW_SCALE_H: begin
+                            row_h_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_ROW_SCALE_H;
+                            advance_xy(high_w_q, height_q, ST_COL_L_SPLIT);
+                        end
+                        OP_COL_L_P1: begin
+                            lh_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_COL_L_P1;
+                            advance_yx(high_h_q, low_w_q, ST_COL_L_U1);
+                        end
+                        OP_COL_L_U1: begin
+                            ll_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_COL_L_U1;
+                            advance_yx(low_h_q, low_w_q, ST_COL_L_P2);
+                        end
+                        OP_COL_L_P2: begin
+                            lh_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_COL_L_P2;
+                            advance_yx(high_h_q, low_w_q, ST_COL_L_U2);
+                        end
+                        OP_COL_L_U2: begin
+                            ll_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_COL_L_U2;
+                            advance_yx(low_h_q, low_w_q, ST_COL_L_SCALE_LL);
+                        end
+                        OP_COL_L_SCALE_LL: begin
+                            ll_mem[y_q][x_q] <= write_value;
+                            if ((y_q == (low_h_q - 1'b1)) && (x_q == (low_w_q - 1'b1))) begin
+                                if (high_h_q == '0) begin
+                                    start_output_or_h();
+                                end else begin
+                                    x_q <= '0;
+                                    y_q <= '0;
+                                    state_q <= ST_COL_L_SCALE_LH;
+                                end
+                            end else begin
+                                state_q <= ST_COL_L_SCALE_LL;
+                                advance_yx(low_h_q, low_w_q, ST_COL_L_SCALE_LH);
+                            end
+                        end
+                        OP_COL_L_SCALE_LH: begin
+                            lh_mem[y_q][x_q] <= write_value;
+                            if ((y_q == (high_h_q - 1'b1)) && (x_q == (low_w_q - 1'b1))) begin
+                                start_output_or_h();
+                            end else begin
+                                state_q <= ST_COL_L_SCALE_LH;
+                                advance_yx(high_h_q, low_w_q, ST_COL_H_SPLIT);
+                            end
+                        end
+                        OP_COL_H_P1: begin
+                            hh_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_COL_H_P1;
+                            advance_yx(high_h_q, high_w_q, ST_COL_H_U1);
+                        end
+                        OP_COL_H_U1: begin
+                            hl_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_COL_H_U1;
+                            advance_yx(low_h_q, high_w_q, ST_COL_H_P2);
+                        end
+                        OP_COL_H_P2: begin
+                            hh_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_COL_H_P2;
+                            advance_yx(high_h_q, high_w_q, ST_COL_H_U2);
+                        end
+                        OP_COL_H_U2: begin
+                            hl_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_COL_H_U2;
+                            advance_yx(low_h_q, high_w_q, ST_COL_H_SCALE_HL);
+                        end
+                        OP_COL_H_SCALE_HL: begin
+                            hl_mem[y_q][x_q] <= write_value;
+                            if ((y_q == (low_h_q - 1'b1)) && (x_q == (high_w_q - 1'b1))) begin
+                                x_q <= '0;
+                                y_q <= '0;
+                                if (high_h_q == '0) begin
+                                    writer_start_q <= 1'b1;
+                                    state_q <= ST_OUTPUT;
+                                end else begin
+                                    state_q <= ST_COL_H_SCALE_HH;
+                                end
+                            end else begin
+                                state_q <= ST_COL_H_SCALE_HL;
+                                advance_yx(low_h_q, high_w_q, ST_COL_H_SCALE_HH);
+                            end
+                        end
+                        OP_COL_H_SCALE_HH: begin
+                            hh_mem[y_q][x_q] <= write_value;
+                            state_q <= ST_COL_H_SCALE_HH;
+                            advance_yx(high_h_q, high_w_q, ST_OUTPUT);
+                        end
+                        default: begin
+                            state_q <= ST_IDLE;
+                            error <= 1'b1;
+                        end
+                    endcase
+                end
+
                 ST_ROW_P1: begin
                     logic signed [CALC_W-1:0] s0;
                     logic signed [CALC_W-1:0] s1;
                     s0 = sx(row_l_mem[y_q][x_q]);
                     s1 = (x_q + 1'b1 < low_w_q) ? sx(row_l_mem[y_q][x_q + 1'b1]) : sx(row_l_mem[y_q][low_w_q - 1'b1]);
-                    row_h_mem[y_q][x_q] <= lift_add(row_h_mem[y_q][x_q], s0 + s1, COEF_ALPHA);
-                    advance_xy(high_w_q, height_q, ST_ROW_U1);
+                    start_pipe_op(OP_ROW_P1, row_h_mem[y_q][x_q], s0 + s1, COEF_ALPHA);
                 end
 
                 ST_ROW_U1: begin
@@ -301,8 +490,7 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] d_right;
                     d_left = (x_q == '0) ? sx(row_h_mem[y_q][0]) : sx(row_h_mem[y_q][x_q - 1'b1]);
                     d_right = (x_q < high_w_q) ? sx(row_h_mem[y_q][x_q]) : sx(row_h_mem[y_q][high_w_q - 1'b1]);
-                    row_l_mem[y_q][x_q] <= lift_add(row_l_mem[y_q][x_q], d_left + d_right, COEF_BETA);
-                    advance_xy(low_w_q, height_q, ST_ROW_P2);
+                    start_pipe_op(OP_ROW_U1, row_l_mem[y_q][x_q], d_left + d_right, COEF_BETA);
                 end
 
                 ST_ROW_P2: begin
@@ -310,8 +498,7 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] s1;
                     s0 = sx(row_l_mem[y_q][x_q]);
                     s1 = (x_q + 1'b1 < low_w_q) ? sx(row_l_mem[y_q][x_q + 1'b1]) : sx(row_l_mem[y_q][low_w_q - 1'b1]);
-                    row_h_mem[y_q][x_q] <= lift_add(row_h_mem[y_q][x_q], s0 + s1, COEF_GAMMA);
-                    advance_xy(high_w_q, height_q, ST_ROW_U2);
+                    start_pipe_op(OP_ROW_P2, row_h_mem[y_q][x_q], s0 + s1, COEF_GAMMA);
                 end
 
                 ST_ROW_U2: begin
@@ -319,24 +506,15 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] d_right;
                     d_left = (x_q == '0) ? sx(row_h_mem[y_q][0]) : sx(row_h_mem[y_q][x_q - 1'b1]);
                     d_right = (x_q < high_w_q) ? sx(row_h_mem[y_q][x_q]) : sx(row_h_mem[y_q][high_w_q - 1'b1]);
-                    row_l_mem[y_q][x_q] <= lift_add(row_l_mem[y_q][x_q], d_left + d_right, COEF_DELTA);
-                    advance_xy(low_w_q, height_q, ST_ROW_SCALE_L);
+                    start_pipe_op(OP_ROW_U2, row_l_mem[y_q][x_q], d_left + d_right, COEF_DELTA);
                 end
 
                 ST_ROW_SCALE_L: begin
-                    row_l_mem[y_q][x_q] <= mul_q14(sx(row_l_mem[y_q][x_q]), COEF_K);
-                    if ((x_q == (low_w_q - 1'b1)) && (y_q == (height_q - 1'b1))) begin
-                        x_q <= '0;
-                        y_q <= '0;
-                        state_q <= (high_w_q == '0) ? ST_COL_L_SPLIT : ST_ROW_SCALE_H;
-                    end else begin
-                        advance_xy(low_w_q, height_q, ST_ROW_SCALE_H);
-                    end
+                    start_pipe_op(OP_ROW_SCALE_L, '0, sx(row_l_mem[y_q][x_q]), COEF_K);
                 end
 
                 ST_ROW_SCALE_H: begin
-                    row_h_mem[y_q][x_q] <= mul_q14(sx(row_h_mem[y_q][x_q]), COEF_K_INV);
-                    advance_xy(high_w_q, height_q, ST_COL_L_SPLIT);
+                    start_pipe_op(OP_ROW_SCALE_H, '0, sx(row_h_mem[y_q][x_q]), COEF_K_INV);
                 end
 
                 ST_COL_L_SPLIT: begin
@@ -359,8 +537,7 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] s1;
                     s0 = sx(ll_mem[y_q][x_q]);
                     s1 = (y_q + 1'b1 < low_h_q) ? sx(ll_mem[y_q + 1'b1][x_q]) : sx(ll_mem[low_h_q - 1'b1][x_q]);
-                    lh_mem[y_q][x_q] <= lift_add(lh_mem[y_q][x_q], s0 + s1, COEF_ALPHA);
-                    advance_yx(high_h_q, low_w_q, ST_COL_L_U1);
+                    start_pipe_op(OP_COL_L_P1, lh_mem[y_q][x_q], s0 + s1, COEF_ALPHA);
                 end
 
                 ST_COL_L_U1: begin
@@ -368,8 +545,7 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] d_right;
                     d_left = (y_q == '0) ? sx(lh_mem[0][x_q]) : sx(lh_mem[y_q - 1'b1][x_q]);
                     d_right = (y_q < high_h_q) ? sx(lh_mem[y_q][x_q]) : sx(lh_mem[high_h_q - 1'b1][x_q]);
-                    ll_mem[y_q][x_q] <= lift_add(ll_mem[y_q][x_q], d_left + d_right, COEF_BETA);
-                    advance_yx(low_h_q, low_w_q, ST_COL_L_P2);
+                    start_pipe_op(OP_COL_L_U1, ll_mem[y_q][x_q], d_left + d_right, COEF_BETA);
                 end
 
                 ST_COL_L_P2: begin
@@ -377,8 +553,7 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] s1;
                     s0 = sx(ll_mem[y_q][x_q]);
                     s1 = (y_q + 1'b1 < low_h_q) ? sx(ll_mem[y_q + 1'b1][x_q]) : sx(ll_mem[low_h_q - 1'b1][x_q]);
-                    lh_mem[y_q][x_q] <= lift_add(lh_mem[y_q][x_q], s0 + s1, COEF_GAMMA);
-                    advance_yx(high_h_q, low_w_q, ST_COL_L_U2);
+                    start_pipe_op(OP_COL_L_P2, lh_mem[y_q][x_q], s0 + s1, COEF_GAMMA);
                 end
 
                 ST_COL_L_U2: begin
@@ -386,32 +561,15 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] d_right;
                     d_left = (y_q == '0) ? sx(lh_mem[0][x_q]) : sx(lh_mem[y_q - 1'b1][x_q]);
                     d_right = (y_q < high_h_q) ? sx(lh_mem[y_q][x_q]) : sx(lh_mem[high_h_q - 1'b1][x_q]);
-                    ll_mem[y_q][x_q] <= lift_add(ll_mem[y_q][x_q], d_left + d_right, COEF_DELTA);
-                    advance_yx(low_h_q, low_w_q, ST_COL_L_SCALE_LL);
+                    start_pipe_op(OP_COL_L_U2, ll_mem[y_q][x_q], d_left + d_right, COEF_DELTA);
                 end
 
                 ST_COL_L_SCALE_LL: begin
-                    ll_mem[y_q][x_q] <= mul_q14(sx(ll_mem[y_q][x_q]), COEF_K);
-                    if ((y_q == (low_h_q - 1'b1)) && (x_q == (low_w_q - 1'b1))) begin
-                        if (high_h_q == '0) begin
-                            start_output_or_h();
-                        end else begin
-                            x_q <= '0;
-                            y_q <= '0;
-                            state_q <= ST_COL_L_SCALE_LH;
-                        end
-                    end else begin
-                        advance_yx(low_h_q, low_w_q, ST_COL_L_SCALE_LH);
-                    end
+                    start_pipe_op(OP_COL_L_SCALE_LL, '0, sx(ll_mem[y_q][x_q]), COEF_K);
                 end
 
                 ST_COL_L_SCALE_LH: begin
-                    lh_mem[y_q][x_q] <= mul_q14(sx(lh_mem[y_q][x_q]), COEF_K_INV);
-                    if ((y_q == (high_h_q - 1'b1)) && (x_q == (low_w_q - 1'b1))) begin
-                        start_output_or_h();
-                    end else begin
-                        advance_yx(high_h_q, low_w_q, ST_COL_H_SPLIT);
-                    end
+                    start_pipe_op(OP_COL_L_SCALE_LH, '0, sx(lh_mem[y_q][x_q]), COEF_K_INV);
                 end
 
                 ST_COL_H_SPLIT: begin
@@ -434,8 +592,7 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] s1;
                     s0 = sx(hl_mem[y_q][x_q]);
                     s1 = (y_q + 1'b1 < low_h_q) ? sx(hl_mem[y_q + 1'b1][x_q]) : sx(hl_mem[low_h_q - 1'b1][x_q]);
-                    hh_mem[y_q][x_q] <= lift_add(hh_mem[y_q][x_q], s0 + s1, COEF_ALPHA);
-                    advance_yx(high_h_q, high_w_q, ST_COL_H_U1);
+                    start_pipe_op(OP_COL_H_P1, hh_mem[y_q][x_q], s0 + s1, COEF_ALPHA);
                 end
 
                 ST_COL_H_U1: begin
@@ -443,8 +600,7 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] d_right;
                     d_left = (y_q == '0) ? sx(hh_mem[0][x_q]) : sx(hh_mem[y_q - 1'b1][x_q]);
                     d_right = (y_q < high_h_q) ? sx(hh_mem[y_q][x_q]) : sx(hh_mem[high_h_q - 1'b1][x_q]);
-                    hl_mem[y_q][x_q] <= lift_add(hl_mem[y_q][x_q], d_left + d_right, COEF_BETA);
-                    advance_yx(low_h_q, high_w_q, ST_COL_H_P2);
+                    start_pipe_op(OP_COL_H_U1, hl_mem[y_q][x_q], d_left + d_right, COEF_BETA);
                 end
 
                 ST_COL_H_P2: begin
@@ -452,8 +608,7 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] s1;
                     s0 = sx(hl_mem[y_q][x_q]);
                     s1 = (y_q + 1'b1 < low_h_q) ? sx(hl_mem[y_q + 1'b1][x_q]) : sx(hl_mem[low_h_q - 1'b1][x_q]);
-                    hh_mem[y_q][x_q] <= lift_add(hh_mem[y_q][x_q], s0 + s1, COEF_GAMMA);
-                    advance_yx(high_h_q, high_w_q, ST_COL_H_U2);
+                    start_pipe_op(OP_COL_H_P2, hh_mem[y_q][x_q], s0 + s1, COEF_GAMMA);
                 end
 
                 ST_COL_H_U2: begin
@@ -461,29 +616,15 @@ module dwt_2d_97_frame #(
                     logic signed [CALC_W-1:0] d_right;
                     d_left = (y_q == '0) ? sx(hh_mem[0][x_q]) : sx(hh_mem[y_q - 1'b1][x_q]);
                     d_right = (y_q < high_h_q) ? sx(hh_mem[y_q][x_q]) : sx(hh_mem[high_h_q - 1'b1][x_q]);
-                    hl_mem[y_q][x_q] <= lift_add(hl_mem[y_q][x_q], d_left + d_right, COEF_DELTA);
-                    advance_yx(low_h_q, high_w_q, ST_COL_H_SCALE_HL);
+                    start_pipe_op(OP_COL_H_U2, hl_mem[y_q][x_q], d_left + d_right, COEF_DELTA);
                 end
 
                 ST_COL_H_SCALE_HL: begin
-                    hl_mem[y_q][x_q] <= mul_q14(sx(hl_mem[y_q][x_q]), COEF_K);
-                    if ((y_q == (low_h_q - 1'b1)) && (x_q == (high_w_q - 1'b1))) begin
-                        x_q <= '0;
-                        y_q <= '0;
-                        if (high_h_q == '0) begin
-                            writer_start_q <= 1'b1;
-                            state_q <= ST_OUTPUT;
-                        end else begin
-                            state_q <= ST_COL_H_SCALE_HH;
-                        end
-                    end else begin
-                        advance_yx(low_h_q, high_w_q, ST_COL_H_SCALE_HH);
-                    end
+                    start_pipe_op(OP_COL_H_SCALE_HL, '0, sx(hl_mem[y_q][x_q]), COEF_K);
                 end
 
                 ST_COL_H_SCALE_HH: begin
-                    hh_mem[y_q][x_q] <= mul_q14(sx(hh_mem[y_q][x_q]), COEF_K_INV);
-                    advance_yx(high_h_q, high_w_q, ST_OUTPUT);
+                    start_pipe_op(OP_COL_H_SCALE_HH, '0, sx(hh_mem[y_q][x_q]), COEF_K_INV);
                 end
 
                 ST_OUTPUT: begin

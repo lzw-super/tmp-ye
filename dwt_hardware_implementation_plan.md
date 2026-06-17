@@ -34,6 +34,7 @@
   -> 2-level DWT 软件/vector/RTL wrapper + VCS/DC 前端验证
   -> line-based row-cache DWT + VCS/DC 前端验证
   -> CDF 9/7 fixed-point 软件/vector/RTL + VCS/DC 前端验证
+  -> CDF 9/7 N2 pipeline 时序优化 + DC QoR 红线检查
 ```
 
 后续扩展仍然限定在前端验证范围内：
@@ -55,8 +56,9 @@
 | V7 | 多级 DWT | 2-level `LL` 递归分解与 golden model 一致 |
 | V8 | line-based 低缓存架构 | 与 frame-based/golden 输出一致，逐步降低 frame buffer 资源 |
 | V9 | CDF 9/7 定点版本 | Q2.14 定点模型逐点对齐，VCS/DC 前端通过 |
+| V9-N2 | CDF 9/7 时序路径优化 | 常数乘/lift 写回拆成 prepare/mul/write pipeline，DC QoR 红线 PASS |
 
-截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版；V9 已完成 Q2.14 CDF 9/7 fixed-point 前端闭环。后续可继续推进 M2 列向 line-buffer/存储端口化，或对 9/7 常数乘增加流水线/shift-add 优化。
+截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版；V9 已完成 Q2.14 CDF 9/7 fixed-point 前端闭环；V9-N2 已完成 9/7 常数乘/lift 写回路径 pipeline 化和 DC QoR 红线检查。后续可继续推进 M2 列向 line-buffer/存储端口化，或继续对 9/7 做 shift-add/更高频率约束优化。
 
 仍不作为本项目前端阶段目标：
 
@@ -102,6 +104,7 @@
 └── syn/
     ├── dc/
     │   ├── run_dc.tcl
+    │   ├── check_qor.py
     │   └── constraints.sdc
     └── reports/
 ```
@@ -1457,15 +1460,70 @@ make -C syn/dc clean synth_2d_97 check_no_ver318
 说明：
 
 - 9/7 版本使用多个常数乘法，5x3 小 wrapper 的面积约为同尺寸 5/3 frame baseline 的 2 倍量级，属于预期。
-- 当前 critical path 已接近 10ns 约束，后续若提高频率，应优先对常数乘和 lift_add 路径插入 pipeline，或者将常数乘改为分级 shift-add。
+- N 阶段 critical path 已接近 10ns 约束，因此 N2 已优先对常数乘和 lift_add 写回路径插入 pipeline；后续若继续提高频率，可再考虑常数乘分级 shift-add 或更细粒度流水。
 - 当前 N 阶段只验证正变换 fixed-point RTL 与 fixed-point golden 一致；浮点 9/7 的压缩质量、PSNR/SSIM 和 IDWT 97 不在本阶段范围内。
+
+### 阶段 N2：CDF 9/7 pipeline 时序路径优化
+
+阶段 N2 针对 `dwt_2d_97_syn_top` 的 DC critical path 做前端时序优化。N 阶段最差路径从 `y_q_reg` 出发，经过状态/地址选择、加法、Q2.14 常数乘、rounding 和 lift/writeback，最终写入 `hh_mem`，单周期逻辑深度为 9.19ns，距离 10ns 约束余量较小。
+
+- [x] 建立 DC QoR 红线检查脚本，先用 N 阶段报告确认 `critical path > 7.50ns` 会失败。
+- [x] 将 9/7 lifting/scale 的操作拆成 `prepare -> ST_MUL -> ST_WRITE` 三段。
+- [x] 通过 `op_q` 记录当前行/列、P/U/scale 操作，通过 `pipe_base_q/pipe_value_q/pipe_coef_q/pipe_product_q` 保存跨周期操作数。
+- [x] 保持 fixed-point 数值规则不变：乘法仍使用 Q2.14 signed round-to-nearest，scale 操作直接写乘积，lifting 操作写 `base + product`。
+- [x] 重新跑 9/7 VCS vector regression 和 DC synthesis，记录 N/N2 QoR 对比。
+
+阶段 N2 新增/修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `rtl/dwt_2d_97_frame.sv` | 新增 `ST_MUL/ST_WRITE` 公共 pipeline 状态、`op_q` 操作枚举和 `pipe_*` 操作数寄存器；所有 P1/U1/P2/U2/scale 状态改为先准备操作数，再统一乘法和写回。 |
+| `syn/dc/check_qor.py` | 解析 DC `report_qor` 中的 `Critical Path Length` 和 `Critical Path Slack`，按命令行阈值返回 PASS/FAIL。 |
+| `syn/dc/Makefile` | 新增 `QOR_97_MAX_CRIT_NS ?= 7.50` 和 `check_2d_97_n2_qor` 目标，用于把 N2 时序优化固化成可复跑门禁。 |
+| `dwt_hardware_implementation_plan.md` | 记录 N2 的设计动机、实现拆分、调试记录、QoR 对比和验收命令。 |
+
+阶段 N2 TDD/调试记录：
+
+```text
+RED:
+  make -C syn/dc check_2d_97_n2_qor
+  FAIL: critical path 9.19ns > limit 7.50ns
+
+调试:
+  首版 pipeline VCS 出现 checker/random mismatch。根因是 ST_WRITE 复用
+  advance_xy/advance_yx 时，非最后一个 sample 会保持当前 state；
+  对 pipeline 后的状态机而言这会停留在 ST_WRITE，并重复使用旧乘积写回。
+  修复方式是在每个 OP 写回分支调用 advance 前，先把 state_q 设回对应
+  prepare 状态，最后一个 sample 的跨阶段跳转仍由 advance 或显式分支覆盖。
+
+GREEN:
+  make -C sim clean run_2d_97_vectors
+  [PASS] tb_dwt_2d_97_vectors cases=4 checked=446 mismatches=0
+
+  make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n2_qor
+  PASS: critical path=6.09ns slack=3.68ns
+```
+
+阶段 N2 DC 对比：
+
+| 版本 | critical path | setup slack | cell area | cells | sequential cells | constraint |
+|---|---:|---:|---:|---:|---:|---|
+| N baseline | 9.19ns | 0.57ns | 24873.926003 | 12010 | 1710 | 无 violated constraints |
+| N2 pipeline | 6.09ns | 3.68ns | 18612.285937 | 10378 | 1783 | 无 violated constraints |
+
+说明：
+
+- critical path 降低约 33.7%，setup slack 从 0.57ns 提升到 3.68ns，达到当前 N2 红线 `critical path <= 7.50ns`。
+- cell area 降低约 25.2%，主要来自常数乘法/lift 写回逻辑被分周期复用；pipeline 控制寄存器使 sequential cell count 从 1710 增加到 1783。
+- 同一组 9/7 vector 的仿真时间从 N 阶段约 40.895us 增至 N2 约 94.415us，属于以吞吐/延迟换时序余量的前端验证版本。
+- N2 只改变运算调度，不改变 fixed-point golden 对齐规则；当前 VCS 仍要求 RTL 与 golden 完全逐点一致。
 
 建议验收命令：
 
 ```bash
 python3 -m unittest discover -s sw
 make -C sim clean run_2d_97_vectors
-make -C syn/dc clean synth_2d_97 check_no_ver318
+make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n2_qor
 ```
 
 阶段 N 通过标准：
@@ -1474,6 +1532,7 @@ make -C syn/dc clean synth_2d_97 check_no_ver318
 软件 fixed-point 9/7 输出稳定可复现
 RTL 输出误差不超过 meta 中记录的阈值
 DC compile 完成并记录面积/时序
+N2 QoR 红线检查 PASS
 ```
 
 ## 9. 里程碑和验收
@@ -1492,7 +1551,7 @@ DC compile 完成并记录面积/时序
 | M10 | IDWT | 正反变换链路 VCS PASS，IDWT DC compile PASS |
 | M11 | 多级 DWT | 2-level golden vector VCS PASS，DC compile PASS |
 | M12 | Line-based | 与 frame-based 输出一致，DC 资源趋势改善 |
-| M13 | CDF 9/7 | fixed-point 误差阈值内，VCS/DC 前端通过 |
+| M13 | CDF 9/7 | fixed-point 误差阈值内，VCS/DC 前端通过，N2 pipeline QoR 红线 PASS |
 | M14 | 实现报告 | 汇总仿真、面积、时序、问题和下一步 |
 
 每个里程碑完成后建议记录：
@@ -1527,9 +1586,9 @@ PASS/FAIL 摘要
 |---:|---|---|
 | 1 | M2：列向 line-buffer / memory wrapper | M1 已去掉完整输入帧缓存，下一步资源优化重点是 `row_l/row_h/subband` 大数组 |
 | 2 | J/M：frame memory 完整端口化 | 需要与 line-based 或 SRAM wrapper 一起定义多读口/时序边界 |
-| 3 | N2：CDF 9/7 pipeline/质量评估 | N 阶段已完成固定点前端闭环；后续重点是 timing pipeline、shift-add 优化和浮点质量对比 |
+| 3 | N3：CDF 9/7 shift-add/质量评估 | N2 已完成 timing pipeline；后续重点是常数乘 shift-add 资源优化、更高频率约束和浮点质量对比 |
 
-已完成的 G/H/I/J/K/L/M1/N 阶段后续作为回归基线维护，不再列为下一步开发优先级。
+已完成的 G/H/I/J/K/L/M1/N/N2 阶段后续作为回归基线维护，不再列为下一步开发优先级。
 
 本项目继续保持前端边界：
 
@@ -1580,6 +1639,7 @@ make -C syn/dc synth_2d_line
 make -C syn/dc synth_2d_97
 make -C syn/dc synth_matrix
 make -C syn/dc check_no_ver318
+make -C syn/dc check_2d_97_n2_qor
 ```
 
 后续阶段目标命令：
@@ -1589,9 +1649,9 @@ make -C syn/dc check_no_ver318
 make -C sim run_2d_line_vectors
 make -C syn/dc synth_2d_line
 
-# 阶段 N2
+# 阶段 N3（可选，更高频率或 shift-add 资源优化）
 make -C sim run_2d_97_vectors
-make -C syn/dc synth_2d_97
+make -C syn/dc synth_2d_97 check_2d_97_n2_qor
 ```
 
 这些后续命令在对应阶段实现前作为目标接口记录。已实现命令必须保持可运行；若迁移环境中的 Nangate45 DB 路径不同，可在运行 DC 前先设置 `NANGATE45_DB`。

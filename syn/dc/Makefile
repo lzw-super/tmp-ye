@@ -5,8 +5,9 @@ SYN_TOP_FILE ?= $(TOP).sv
 COMPILE_MODE ?= ultra
 EXTRA_RTL ?=
 LOG      ?= ../reports/$(TOP).dc.log
+QOR_97_MAX_CRIT_NS ?= 7.50
 
-.PHONY: synth synth_5x3 synth_17x15 synth_top synth_idwt_2d synth_2d_multilevel synth_2d_line synth_2d_97 synth_matrix check_no_ver318 clean
+.PHONY: synth synth_5x3 synth_17x15 synth_top synth_idwt_2d synth_2d_multilevel synth_2d_line synth_2d_97 synth_matrix check_no_ver318 check_2d_97_n2_qor clean
 
 synth:
 	mkdir -p ../reports
@@ -41,6 +42,9 @@ synth_matrix: clean
 check_no_ver318:
 	ls ../reports/*.dc.log >/dev/null
 	! grep -n "VER-318" ../reports/*.dc.log
+
+check_2d_97_n2_qor:
+	python3 check_qor.py ../reports/dwt_2d_97_syn_top.qor.rpt --max-critical-path $(QOR_97_MAX_CRIT_NS)
 
 clean:
 	rm -rf ../reports/*
