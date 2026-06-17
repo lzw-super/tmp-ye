@@ -32,6 +32,11 @@ FILELIST_2D_MULTILEVEL = filelist_2d_multilevel.f
 SIMV_2D_MULTILEVEL = simv_2d_multilevel
 LOG_2D_MULTILEVEL_COMPILE = compile_2d_multilevel.log
 LOG_2D_MULTILEVEL_RUN = run_2d_multilevel.log
+TOP_2D_LINE = tb_dwt_2d_line_vectors
+FILELIST_2D_LINE = filelist_2d_line.f
+SIMV_2D_LINE = simv_2d_line
+LOG_2D_LINE_COMPILE = compile_2d_line.log
+LOG_2D_LINE_RUN = run_2d_line.log
 VECTOR_CASE ?= ../sw/vectors/case_002_random_8x8
 VECTOR_CASE_LIST ?= vector_cases.txt
 MULTILEVEL_VECTOR_CASE_LIST ?= multilevel_vector_cases.txt
@@ -44,7 +49,7 @@ VCS_COMPILE_OPTS = \
 	-debug_acc+all \
 	-kdb
 
-.PHONY: all vcs_1d run_1d vcs_2d run_2d vcs_2d_vectors run_2d_vectors vcs_top run_top vcs_idwt_2d run_idwt_2d vcs_2d_multilevel run_2d_multilevel regression regression_vectors list clean
+.PHONY: all vcs_1d run_1d vcs_2d run_2d vcs_2d_vectors run_2d_vectors vcs_top run_top vcs_idwt_2d run_idwt_2d vcs_2d_multilevel run_2d_multilevel vcs_2d_line run_2d_line_vectors regression regression_vectors list clean
 
 all: regression
 
@@ -99,5 +104,11 @@ vcs_2d_multilevel: pthread_yield_shim.o
 run_2d_multilevel: vcs_2d_multilevel
 	./$(SIMV_2D_MULTILEVEL) +CASE_LIST=$(MULTILEVEL_VECTOR_CASE_LIST) -l $(LOG_2D_MULTILEVEL_RUN)
 
+vcs_2d_line: pthread_yield_shim.o
+	$(VCS) $(VCS_COMPILE_OPTS) -l $(LOG_2D_LINE_COMPILE) -top $(TOP_2D_LINE) -f $(FILELIST_2D_LINE) pthread_yield_shim.o -o $(SIMV_2D_LINE)
+
+run_2d_line_vectors: vcs_2d_line
+	./$(SIMV_2D_LINE) +CASE_LIST=$(VECTOR_CASE_LIST) -l $(LOG_2D_LINE_RUN)
+
 clean:
-	rm -rf csrc simv simv.daidir simv_1d simv_1d.daidir simv_2d simv_2d.daidir simv_2d_vectors simv_2d_vectors.daidir simv_top simv_top.daidir simv_idwt_2d simv_idwt_2d.daidir simv_2d_multilevel simv_2d_multilevel.daidir ucli.key *.log *.vpd *.fsdb *.key DVEfiles verdiLog novas.* *.o
+	rm -rf csrc simv simv.daidir simv_1d simv_1d.daidir simv_2d simv_2d.daidir simv_2d_vectors simv_2d_vectors.daidir simv_top simv_top.daidir simv_idwt_2d simv_idwt_2d.daidir simv_2d_multilevel simv_2d_multilevel.daidir simv_2d_line simv_2d_line.daidir ucli.key *.log *.vpd *.fsdb *.key DVEfiles verdiLog novas.* *.o

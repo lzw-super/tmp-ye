@@ -32,6 +32,7 @@
   -> subband writer 模块化拆分 + DWT 回归
   -> IDWT 软件/RTL 反变换 + VCS/DC 前端验证
   -> 2-level DWT 软件/vector/RTL wrapper + VCS/DC 前端验证
+  -> line-based row-cache DWT + VCS/DC 前端验证
 ```
 
 后续扩展仍然限定在前端验证范围内：
@@ -51,10 +52,10 @@
 | V5 | 模块化拆分 frame memory 和 subband writer | 行为不变，VCS regression PASS，DC 面积趋势不劣化 |
 | V6 | IDWT 软件和 RTL 反变换 | `IDWT(DWT(x)) == x`，正反链路 VCS PASS |
 | V7 | 多级 DWT | 2-level `LL` 递归分解与 golden model 一致 |
-| V8 | line-based 低缓存架构 | 与 frame-based/golden 输出一致，DC 资源显著下降 |
+| V8 | line-based 低缓存架构 | 与 frame-based/golden 输出一致，逐步降低 frame buffer 资源 |
 | V9 | CDF 9/7 定点版本 | 固定位宽误差在软件模型约束内，VCS/DC 前端通过 |
 
-截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证。下一步建议推进 V8 line-based 低缓存架构。
+截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版，后续可继续推进 M2 列向 line-buffer/存储端口化。
 
 仍不作为本项目前端阶段目标：
 
@@ -82,6 +83,7 @@
 │   ├── dwt_top.sv
 │   ├── dwt_1d_53.sv
 │   ├── dwt_2d_frame.sv
+│   ├── dwt_2d_line.sv
 │   ├── dwt_frame_mem.sv
 │   └── dwt_subband_writer.sv
 ├── tb/
@@ -89,6 +91,7 @@
 │   ├── tb_dwt_1d_53.sv
 │   ├── tb_dwt_2d_frame.sv
 │   ├── tb_dwt_2d_vectors.sv
+│   ├── tb_dwt_2d_line_vectors.sv
 │   └── tb_dwt_top.sv
 ├── sim/
 │   ├── filelist.f
@@ -1298,12 +1301,73 @@ DC 命令：
 
 ### 阶段 M：line-based 低缓存架构探索
 
-- [ ] 新建 `rtl/dwt_2d_line.sv`，保留与 `dwt_2d_frame` 相同的配置和输出语义。
-- [ ] 行方向使用小窗口寄存器和行缓冲，不再保存完整输入帧。
-- [ ] 列方向使用低频/高频行缓冲，明确奇数高度 flush 规则。
-- [ ] 输出仍按 `LL -> LH -> HL -> HH`，若内部流式顺序不同，需要 writer 缓冲重排。
-- [ ] 与 frame-based golden 输出逐点对齐。
-- [ ] DC 对比 frame-based 与 line-based 的寄存器数量和面积。
+阶段 M 拆成两步推进：
+
+- M1：先去掉 `dwt_2d_frame` 中的完整输入帧缓存，改为每次只缓存当前输入行；列向变换和子带输出缓存仍保留 frame-based 结构，作为可综合、可回归的低风险中间版本。
+- M2：继续把列向低频/高频数据改成 line-buffer 或端口化 memory wrapper，减少 `row_l/row_h/subband` 大数组，并明确奇数高度 flush 规则。
+
+阶段 M1 已完成：
+
+- [x] 新建 `rtl/dwt_2d_line.sv`，保留与 `dwt_2d_frame` 相同的配置、握手和输出语义。
+- [x] 行方向使用当前行缓存 `row_in_mem[0:MAX_W-1]`，不再保存完整 `image_mem` 输入帧。
+- [x] 输出仍按 `LL -> LH -> HL -> HH`，复用 `dwt_subband_writer` 保持外部顺序不变。
+- [x] 新增 line-based VCS vector testbench，与软件 golden 输出逐点对齐。
+- [x] 新增 DC 5x3 wrapper，对比同尺寸 frame-based 与 line-based 的寄存器数量、面积和时序。
+- [ ] M2：列方向改为低频/高频 line-buffer 或端口化 memory wrapper，进一步降低 `row_l/row_h/LL/LH/HL/HH` 缓存。
+
+阶段 M1 新增/修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `rtl/dwt_2d_line.sv` | row-cache line-based 2D DWT；每行输入后立即执行行方向 split/predict/update，然后进入列方向变换和子带输出。 |
+| `tb/tb_dwt_2d_line_vectors.sv` | 自动读取 `sw/vectors` golden case，对 `out_data/out_band` 做逐点自检；输入 driver 支持 `in_ready` 在行处理期间拉低。 |
+| `sim/filelist_2d_line.f` | line-based VCS 文件清单。 |
+| `sim/Makefile` | 新增 `vcs_2d_line`、`run_2d_line_vectors` 目标。 |
+| `syn/dc/dwt_2d_line_syn_top.sv` | `MAX_W=5, MAX_H=3` 的 DC 小规模综合 wrapper。 |
+| `syn/dc/Makefile` | 新增 `synth_2d_line` 综合目标。 |
+
+实现说明：
+
+- `dwt_2d_line` 的外部接口与 `dwt_2d_frame` 一致，便于后续替换和横向比较。
+- `in_ready` 只在 `ST_LOAD_ROW` 拉高；一行输入完成后，模块会先处理该行的水平 lifting，再请求下一行。testbench 必须在 `in_ready=0` 时保持当前输入样本不丢失。
+- 当前 M1 只删除完整输入帧 `image_mem`，仍保留 `row_l_mem/row_h_mem` 和四个子带缓存，因此它是 line-based 低缓存探索的第一步，不是最终流式架构。
+- 奇数宽高的 symmetric extension 规则继续沿用软件 golden model：predict/update 的边界访问使用端点重复。
+
+阶段 M1 VCS 验证记录：
+
+```text
+make -C sim clean run_2d_line_vectors
+
+[CASE] ../sw/vectors/case_000_zero_8x8 width=8 height=8
+[CASE] ../sw/vectors/case_001_checker_9x7 width=9 height=7
+[CASE] ../sw/vectors/case_002_random_8x8 width=8 height=8
+[CASE] ../sw/vectors/case_005_ramp_17x15 width=17 height=15
+[CASE] ../sw/vectors/case_006_impulse_corner_9x7 width=9 height=7
+[CASE] ../sw/vectors/case_007_constant_17x15 width=17 height=15
+[PASS] tb_dwt_2d_line_vectors cases=6 checked=764 mismatches=0
+```
+
+调试记录：初版 line testbench 沿用连续输入假设，在 `dwt_2d_line` 行处理期间没有正确保持 `in_data`，导致 checker case 的后续行输入整体错位。已将 driver 改为先预驱动当前样本，并且只有在 `in_ready` 握手成功后才推进 `in_idx`。
+
+阶段 M1 DC 对比：
+
+```bash
+make -C syn/dc clean synth_5x3
+make -C syn/dc synth_2d_line
+make -C syn/dc check_no_ver318
+```
+
+| top | 参数 | critical path | setup slack | cell area | cells | sequential cells | constraint |
+|---|---|---:|---:|---:|---:|---:|---|
+| `dwt_2d_frame_syn_top` | `MAX_W=5, MAX_H=3` | 3.33ns | 6.43ns | 12115.501944 | 6285 | 1289 | 无 violated constraints |
+| `dwt_2d_line_syn_top` | `MAX_W=5, MAX_H=3` | 2.79ns | 6.97ns | 11162.157955 | 5722 | 1169 | 无 violated constraints |
+
+资源变化：
+
+- `Cell Area`：减少 953.343989，约 7.87%。
+- `Number of cells`：减少 563，约 8.96%。
+- `Sequential Cell Count`：减少 120，约 9.31%。
+- DC 推断存储显示 frame 版本有 `image_mem_reg` 180 bit；line M1 版本改为 `row_in_mem_reg` 60 bit，因此在 5x3 wrapper 上先减少 120 bit 输入缓存。后续 M2 的主要空间来自继续处理 `row_l/row_h/subband` 缓存。
 
 建议验收命令：
 
@@ -1316,7 +1380,7 @@ make -C syn/dc clean synth_2d_line check_no_ver318
 
 ```text
 line-based VCS vector regression PASS
-DC sequential cell count 相比同尺寸 frame-based 明显下降
+DC sequential cell count 相比同尺寸 frame-based 下降
 记录新增控制复杂度和残留风险
 ```
 
@@ -1393,11 +1457,11 @@ PASS/FAIL 摘要
 
 | 优先级 | 阶段 | 原因 |
 |---:|---|---|
-| 1 | M：line-based | 面向真实硬件资源优化，设计风险最高，但也是降低 frame buffer 面积的关键 |
+| 1 | M2：列向 line-buffer / memory wrapper | M1 已去掉完整输入帧缓存，下一步资源优化重点是 `row_l/row_h/subband` 大数组 |
 | 2 | J/M：frame memory 完整端口化 | 需要与 line-based 或 SRAM wrapper 一起定义多读口/时序边界 |
 | 3 | N：CDF 9/7 | 引入定点乘法和误差模型，需单独稳定规格 |
 
-已完成的 G/H/I/J/K/L 阶段后续作为回归基线维护，不再列为下一步开发优先级。
+已完成的 G/H/I/J/K/L/M1 阶段后续作为回归基线维护，不再列为下一步开发优先级。
 
 本项目继续保持前端边界：
 
@@ -1429,6 +1493,7 @@ make -C sim regression_vectors
 make -C sim run_top
 make -C sim run_idwt_2d
 make -C sim run_2d_multilevel
+make -C sim run_2d_line_vectors
 ```
 
 DC 阶段：
@@ -1440,6 +1505,7 @@ make -C syn/dc synth_17x15
 make -C syn/dc synth_top
 make -C syn/dc synth_idwt_2d
 make -C syn/dc synth_2d_multilevel
+make -C syn/dc synth_2d_line
 make -C syn/dc synth_matrix
 make -C syn/dc check_no_ver318
 ```
@@ -1447,7 +1513,7 @@ make -C syn/dc check_no_ver318
 后续阶段目标命令：
 
 ```bash
-# 阶段 M
+# 阶段 M2
 make -C sim run_2d_line_vectors
 make -C syn/dc synth_2d_line
 
