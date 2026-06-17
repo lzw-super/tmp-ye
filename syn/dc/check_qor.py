@@ -21,11 +21,15 @@ def main(argv=None) -> int:
     parser.add_argument("report", type=Path)
     parser.add_argument("--max-critical-path", type=float)
     parser.add_argument("--min-slack", type=float)
+    parser.add_argument("--max-cell-area", type=float)
     args = parser.parse_args(argv)
 
     text = args.report.read_text()
     critical_path = _extract_float(text, "Critical Path Length")
     slack = _extract_float(text, "Critical Path Slack")
+    cell_area = (
+        _extract_float(text, "Cell Area") if args.max_cell_area is not None else None
+    )
 
     failures = []
     if args.max_critical_path is not None and critical_path > args.max_critical_path:
@@ -34,13 +38,20 @@ def main(argv=None) -> int:
         )
     if args.min_slack is not None and slack < args.min_slack:
         failures.append(f"slack {slack:.2f}ns < limit {args.min_slack:.2f}ns")
+    if cell_area is not None and cell_area > args.max_cell_area:
+        failures.append(
+            f"cell area {cell_area:.2f} > limit {args.max_cell_area:.2f}"
+        )
 
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}")
         return 1
 
-    print(f"PASS: critical path={critical_path:.2f}ns slack={slack:.2f}ns")
+    summary = f"PASS: critical path={critical_path:.2f}ns slack={slack:.2f}ns"
+    if cell_area is not None:
+        summary += f" cell_area={cell_area:.2f}"
+    print(summary)
     return 0
 
 

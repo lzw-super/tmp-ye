@@ -1570,9 +1570,9 @@ GREEN:
 - 9/7 vector regression 仿真时间从 N2 的约 94.415us 增至 N3 的约 121.175us，属于用额外 pipeline 周期换时序余量。
 - N3 不改变 fixed-point 数值规则，也不改变当前仍使用乘法器的实现方式；它只是把乘法内部调度拆细。
 
-### 阶段 N4：CDF 9/7 常系数乘法 shift-add 优化任务
+### 阶段 N4：CDF 9/7 常系数乘法 CSD/shift-add 优化
 
-阶段 N4 暂作为后续优化任务记录，不在 N3 中直接实现。N4 的目标是把当前 `value * coef` 形式的常数乘法替换为加减和移位网络，并与 N3 partial-product pipeline 对比面积、时序和寄存器数量。
+阶段 N4 已把 N3 中仍然存在的常数乘法器替换为加减和移位网络。第一版采用并行 CSD helper，每个 op 直接选择一套组合 shift-add 表达式；该版本 VCS 功能正确，但 DC cell area 为 `19511.10`，高于 N3 的 `19030.70`，因此不作为最终实现。最终版本改为串行 CSD 累加引擎：每个周期处理一个 signed digit，复用一个累加加法器，在最后单独进入 rounding 状态，用吞吐/延迟换面积。
 
 候选经典算法：
 
@@ -1584,20 +1584,88 @@ GREEN:
 | Adder graph / RAG-n | 用图搜索寻找低 adder-depth 或低 adder-count 的常数乘网络。 | 适合在 N4 中探索面积/时序折中，但实现复杂度高于 CSD/NAF。 |
 | Booth/modified Booth | 对乘数编码减少部分积。 | 更偏通用乘法器优化；如果常数固定，优先级低于 CSD/MCM。 |
 
-N4 建议步骤：
+N4 采用策略：
 
-1. 在 Python 中为六个 Q2.14 常数生成 CSD/NAF 表达式，并做随机和边界值 bit-exact 验证。
-2. 为每个常数生成 shift-add/sub RTL helper，先保持 `ST_MUL/ST_MUL_ACC/ST_WRITE` pipeline 边界不变。
-3. 跑 `run_2d_97_vectors` 确认 fixed-point golden 逐点一致。
-4. 跑 `synth_2d_97`，比较 N3 与 N4 的 critical path、area、cells、sequential cells。
-5. 若单常数 CSD 面积改善有限，再尝试 MCM 共享中间项。
+- [x] 用 Python 生成 CSD/NAF signed digit，并验证 `const_mult_shift_add(value, coef) == value * coef`。
+- [x] 增加 N4 QoR gate：`critical path <= 5.50ns` 且 `cell area <= 19030.00`。
+- [x] 尝试并行 CSD helper，确认功能正确但面积失败，记录为被淘汰方案。
+- [x] 改为串行 CSD 累加：`ST_MUL` 清零 accumulator，`ST_MUL_ACC` 按 `mul_term_idx_q` 累加一项，`ST_MUL_ROUND` 做 Q2.14 rounding，`ST_WRITE` 复用原写回逻辑。
+- [x] 保持 fixed-point rounding 和 subband 输出顺序不变。
+
+六个 Q2.14 常数的 CSD/NAF 表达式：
+
+| 常数 | Q2.14 | signed digit 表达式 |
+|---|---:|---|
+| `ALPHA` | `-25987` | `x - (x << 2) + (x << 7) + (x << 9) - (x << 11) + (x << 13) - (x << 15)` |
+| `BETA` | `-868` | `-(x << 2) + (x << 5) + (x << 7) - (x << 10)` |
+| `GAMMA` | `14466` | `(x << 1) + (x << 7) - (x << 11) + (x << 14)` |
+| `DELTA` | `7266` | `(x << 1) - (x << 5) + (x << 7) - (x << 10) + (x << 13)` |
+| `K` | `18835` | `-x + (x << 2) + (x << 4) - (x << 7) + (x << 9) + (x << 11) + (x << 14)` |
+| `K_INV` | `14252` | `-(x << 2) - (x << 4) - (x << 6) - (x << 11) + (x << 14)` |
+
+阶段 N4 新增/修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `sw/csd_const_mult.py` | 新增 CSD/NAF term 生成、shift-add 常系数乘法和表达式格式化工具。 |
+| `sw/test_csd_const_mult.py` | 新增 6 个 9/7 Q2.14 常数的 term 重构、非相邻非零项和随机/边界值 bit-exact 测试。 |
+| `rtl/dwt_2d_97_frame.sv` | 移除 N3 的 `pipe_product_lo_q/pipe_product_hi_q` 部分乘积路径；新增 `pipe_product_full_q`、`mul_term_idx_q`、`ST_MUL_ROUND`、CSD term table 和串行 accumulator。 |
+| `syn/dc/check_qor.py` | 新增 `--max-cell-area` 参数，支持用 QoR report 做面积门禁。 |
+| `syn/dc/Makefile` | 新增 `QOR_97_N4_MAX_CRIT_NS`、`QOR_97_N4_MAX_CELL_AREA` 和 `check_2d_97_n4_qor`。 |
+| `dwt_hardware_implementation_plan.md`、`dwt_hardware_overall_flow.md` | 补充 N4 实现过程、数据通路、控制逻辑和 QoR 对比。 |
+
+阶段 N4 TDD/调试记录：
+
+```text
+RED:
+  python3 -m unittest sw/test_csd_const_mult.py
+  ModuleNotFoundError: No module named 'csd_const_mult'
+
+  make -C syn/dc check_2d_97_n4_qor
+  FAIL: cell area 19030.70 > limit 19030.00
+
+并行 CSD 尝试:
+  make -C sim clean run_2d_97_vectors
+  [PASS] tb_dwt_2d_97_vectors cases=4 checked=446 mismatches=0
+
+  make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n4_qor
+  FAIL: cell area 19511.10 > limit 19030.00
+
+GREEN:
+  python3 -m unittest discover -s sw
+  Ran 22 tests in 6.403s
+  OK
+
+  make -C sim clean run_2d_97_vectors
+  [PASS] tb_dwt_2d_97_vectors cases=4 checked=446 mismatches=0
+  $finish at simulation time 263895000 ps
+
+  make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n4_qor
+  PASS: critical path=4.88ns slack=4.88ns cell_area=17857.91
+```
+
+阶段 N/N2/N3/N4 DC 对比：
+
+| 版本 | 主要调度 | critical path | setup slack | cell area | cells | sequential cells | constraint |
+|---|---|---:|---:|---:|---:|---:|---|
+| N baseline | 单周期 lift/scale 写回 | 9.19ns | 0.57ns | 24873.926003 | 12010 | 1710 | 无 violated constraints |
+| N2 pipeline | prepare/mul/write 三段 | 6.09ns | 3.68ns | 18612.285937 | 10378 | 1783 | 无 violated constraints |
+| N3 partial-product pipeline | prepare/partial-mul/acc-round/write 四段 | 5.27ns | 4.49ns | 19030.703961 | 10569 | 1845 | 无 violated constraints |
+| N4 serial CSD accumulator | prepare/init/term-acc/round/write 多周期 | 4.88ns | 4.88ns | 17857.909943 | 10099 | 1811 | 无 violated constraints |
+
+说明：
+
+- N4 串行 CSD 相比 N3 cell area 减少 `1172.794018`，约 `6.16%`；leaf cell count 减少 `470`，sequential cell count 减少 `34`。
+- N4 critical path 从 N3 的 `5.27ns` 降到 `4.88ns`，最差路径为 `op_q_reg[0] -> pipe_product_full_q_reg[38]` 的 CSD term 选择与累加路径。
+- 9/7 vector regression 仿真时间从 N3 的约 `121.175us` 增至 N4 的约 `263.895us`，这是串行常系数乘法引入的预期延迟代价。
+- N4 仍不改变 fixed-point 数值规则，VCS 输出与 golden vector 逐点一致。
 
 建议验收命令：
 
 ```bash
 python3 -m unittest discover -s sw
 make -C sim clean run_2d_97_vectors
-make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n3_qor
+make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n4_qor
 ```
 
 阶段 N 通过标准：
@@ -1608,6 +1676,7 @@ RTL 输出误差不超过 meta 中记录的阈值
 DC compile 完成并记录面积/时序
 N2 QoR 红线检查 PASS
 N3 QoR 红线检查 PASS
+N4 QoR 红线检查 PASS
 ```
 
 ## 9. 里程碑和验收
@@ -1716,6 +1785,7 @@ make -C syn/dc synth_matrix
 make -C syn/dc check_no_ver318
 make -C syn/dc check_2d_97_n2_qor
 make -C syn/dc check_2d_97_n3_qor
+make -C syn/dc check_2d_97_n4_qor
 ```
 
 后续阶段目标命令：
@@ -1725,9 +1795,9 @@ make -C syn/dc check_2d_97_n3_qor
 make -C sim run_2d_line_vectors
 make -C syn/dc synth_2d_line
 
-# 阶段 N4（可选，常系数乘法 shift-add 资源优化）
+# 阶段 N4（常系数乘法 CSD/shift-add 资源优化）
 make -C sim run_2d_97_vectors
-make -C syn/dc synth_2d_97 check_2d_97_n3_qor
+make -C syn/dc synth_2d_97 check_2d_97_n4_qor
 ```
 
 这些后续命令在对应阶段实现前作为目标接口记录。已实现命令必须保持可运行；若迁移环境中的 Nangate45 DB 路径不同，可在运行 DC 前先设置 `NANGATE45_DB`。

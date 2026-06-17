@@ -545,8 +545,8 @@ ST_WRITE:
 | `op_q` | 标记当前操作属于哪一个 row/column lifting 或 scale 步骤。 |
 | `pipe_base_q` | lifting 原始样本；scale 操作不使用。 |
 | `pipe_value_q` | 送入常数乘的相邻样本和或当前 scale 样本。 |
-| `pipe_coef_q` | 当前操作使用的 Q2.14 系数。 |
-| `pipe_product_q` | `mul_q14()` 的跨周期乘法结果。 |
+| `pipe_coef_q` | N2/N3 使用的 Q2.14 系数寄存器；N4 中常数由 `op_q` 查 CSD term table，综合时该寄存器会被优化掉。 |
+| `pipe_product_q` | Q2.14 rounding 后的跨周期乘法结果。 |
 
 ### 11.2 N3 partial-product pipeline
 
@@ -580,18 +580,74 @@ constraint:    no violated constraints
 
 N3 只改变运算调度，不改变 fixed-point 数值规则。VCS 仍要求 9/7 RTL 与 fixed-point golden vector 逐点完全一致。
 
-### 11.3 N4 常系数乘法优化方向
+### 11.3 N4 串行 CSD 常系数乘法
 
-N4 暂未实现，目标是把当前常数乘法从乘法器形式优化为 shift-add/sub 网络。候选算法包括：
+N4 已把 N3 的部分乘积乘法器替换为 CSD/NAF shift-add/sub 网络。直接并行展开 6 套 CSD helper 虽然功能正确，但 DC 面积为 `19511.10`，高于 N3。因此当前实现采用串行 CSD accumulator：每个周期只累加一个 signed digit 项，复用一条加/减法器和 `pipe_product_full_q`，最后单独 rounding。
+
+候选算法选择：
 
 | 算法 | 说明 |
 |---|---|
-| CSD | 用 `{-1,0,+1}` 稀疏数字表示常数，减少非零项。 |
-| NAF | non-adjacent form，避免相邻非零项，通常减少加减法数量。 |
-| MCM | multiple constant multiplication，在多个常数之间共享移位项和中间和。 |
-| Adder graph/RAG-n | 搜索低 adder-count 或低 adder-depth 的常数乘网络。 |
+| CSD/NAF | 当前采用。Python 生成非相邻 signed digit，RTL 用 term table 固化。 |
+| MCM | 后续可探索多常数共享中间项，但当前串行复用加法器后，收益优先级低于先做 line/frame memory 优化。 |
+| Adder graph/RAG-n | 可进一步压低 adder-depth 或 term count，适合作为后续面积/时序探索。 |
 
-建议 N4 先用 Python 生成并验证 `alpha/beta/gamma/delta/K/K_INV` 的 CSD/NAF 表达式，再生成 RTL helper，与 N3 的 partial-product pipeline 对比面积和时序。
+N4 CSD term table：
+
+| 常数 | Q2.14 | signed digit 表达式 |
+|---|---:|---|
+| `ALPHA` | `-25987` | `x - (x << 2) + (x << 7) + (x << 9) - (x << 11) + (x << 13) - (x << 15)` |
+| `BETA` | `-868` | `-(x << 2) + (x << 5) + (x << 7) - (x << 10)` |
+| `GAMMA` | `14466` | `(x << 1) + (x << 7) - (x << 11) + (x << 14)` |
+| `DELTA` | `7266` | `(x << 1) - (x << 5) + (x << 7) - (x << 10) + (x << 13)` |
+| `K` | `18835` | `-x + (x << 2) + (x << 4) - (x << 7) + (x << 9) + (x << 11) + (x << 14)` |
+| `K_INV` | `14252` | `-(x << 2) - (x << 4) - (x << 6) - (x << 11) + (x << 14)` |
+
+N4 运算调度：
+
+```text
+prepare state:
+  读取 base、value，锁存 op_q / pipe_base_q / pipe_value_q
+
+ST_MUL:
+  pipe_product_full_q <= 0
+  mul_term_idx_q      <= 0
+
+ST_MUL_ACC:
+  shift  = csd_term_shift(op_q, mul_term_idx_q)
+  sign   = csd_term_negative(op_q, mul_term_idx_q)
+  term   = sx_product_value(pipe_value_q) << shift
+  acc    = sign ? acc - term : acc + term
+  if last term -> ST_MUL_ROUND
+  else         -> mul_term_idx_q++
+
+ST_MUL_ROUND:
+  pipe_product_q <= round_q14_product(pipe_product_full_q)
+
+ST_WRITE:
+  scale op:   write_value = pipe_product_q
+  lifting op: write_value = pipe_base_q + pipe_product_q
+```
+
+新增/关键寄存器：
+
+| 寄存器 | 作用 |
+|---|---|
+| `pipe_product_full_q` | 保存 CSD signed digit 串行累加的完整 Q2.14 乘积，宽度为 `PROD_W`。 |
+| `mul_term_idx_q` | 当前 CSD term index，最大支持 7 个 signed digit。 |
+
+N4 优化后，`dwt_2d_97_syn_top` 在当前 DC 10ns 约束下的关键指标：
+
+```text
+critical path: 4.88ns
+setup slack:   4.88ns
+cell area:     17857.909943
+cells:         10099
+seq cells:     1811
+constraint:    no violated constraints
+```
+
+N4 相比 N3 减少约 `6.16%` cell area，同时 critical path 从 `5.27ns` 降到 `4.88ns`。代价是 9/7 vector regression 仿真时间从约 `121.175us` 增加到约 `263.895us`。
 
 ## 12. VCS 功能验证入口
 
@@ -651,13 +707,23 @@ write mapped netlist/ddc/sdc
 make -C syn/dc check_no_ver318
 make -C syn/dc check_2d_97_n2_qor
 make -C syn/dc check_2d_97_n3_qor
+make -C syn/dc check_2d_97_n4_qor
 ```
 
-`check_2d_97_n2_qor` 和 `check_2d_97_n3_qor` 使用 `syn/dc/check_qor.py` 解析 `report_qor`。当前默认要求 N2 critical path 不超过 `7.50ns`，N3 critical path 不超过 `5.50ns`。
+`check_2d_97_n2_qor`、`check_2d_97_n3_qor` 和 `check_2d_97_n4_qor` 使用 `syn/dc/check_qor.py` 解析 `report_qor`。当前默认要求 N2 critical path 不超过 `7.50ns`，N3/N4 critical path 不超过 `5.50ns`；N4 额外要求 cell area 不超过 `19030.00`。
 
 ## 14. 当前实现边界和后续方向
 
 当前 RTL 已经足够用于软件 golden 对齐、VCS 前端仿真和 DC 前端综合，但还不是真实芯片级完整实现。
+
+当前前端实现快照：
+
+| 阶段 | 当前状态 | 主要验收 |
+|---|---|---|
+| 软件 golden/vector | 已实现 | `python3 -m unittest discover -s sw` 覆盖 5/3、9/7、vector 生成和 CSD 常系数乘法等价性。 |
+| CDF 9/7 frame RTL | 已实现到 N4 | `make -C sim run_2d_97_vectors` 对 4 个 golden case、446 个输出点逐点一致。 |
+| N4 常系数乘法 | 已实现 | 串行 CSD accumulator 替代乘法器，DC QoR 为 `critical path=4.88ns`、`cell area=17857.909943`。 |
+| DC 前端综合 | 已实现 | Nangate45 + `compile_ultra` 可生成 timing/area/power/qor/constraint/netlist/ddc/sdc。 |
 
 已知边界：
 
@@ -670,6 +736,6 @@ make -C syn/dc check_2d_97_n3_qor
 
 建议后续实现顺序：
 
-1. M2：继续推进列向 line-buffer 或 memory wrapper，把 `row_l/row_h/subband` 大数组逐步替换为更接近 SRAM/line buffer 的结构。
-2. N4：对 CDF 9/7 常数乘尝试 CSD/NAF/MCM shift-add 优化，并用 QoR gate 记录频率/面积变化。
+1. N5：继续推进列向 line-buffer 或 memory wrapper，把 `row_l/row_h/subband` 大数组逐步替换为更接近 SRAM/line buffer 的结构。
+2. N6：在 N4 串行 CSD 基线上探索 MCM/adder graph，评估是否能在不显著增加周期数的前提下降低 area 或 critical path。
 3. 若进入真实芯片方向，再单独建立 SRAM macro、AXI/NoC、时钟复位、DFT 和后端 signoff 文档。

@@ -30,10 +30,6 @@ module dwt_2d_97_frame #(
     localparam int COEF_FRAC = 14;
     localparam int COEF_W = 17;
     localparam int PROD_W = CALC_W + COEF_W;
-    localparam int COEF_SPLIT = 8;
-    localparam int COEF_LO_W = COEF_SPLIT + 1;
-    localparam int COEF_HI_W = COEF_W - COEF_SPLIT;
-    localparam int PART_W = CALC_W + COEF_LO_W;
 
     localparam logic signed [COEF_W-1:0] COEF_ALPHA = -17'sd25987;
     localparam logic signed [COEF_W-1:0] COEF_BETA  = -17'sd868;
@@ -50,6 +46,7 @@ module dwt_2d_97_frame #(
         ST_ROW_SPLIT,
         ST_MUL,
         ST_MUL_ACC,
+        ST_MUL_ROUND,
         ST_WRITE,
         ST_ROW_P1,
         ST_ROW_U1,
@@ -127,10 +124,10 @@ module dwt_2d_97_frame #(
 
     logic signed [OUT_W-1:0] pipe_base_q;
     logic signed [OUT_W-1:0] pipe_product_q;
-    logic signed [PART_W-1:0] pipe_product_lo_q;
-    logic signed [PART_W-1:0] pipe_product_hi_q;
+    logic signed [PROD_W-1:0] pipe_product_full_q;
     logic signed [CALC_W-1:0] pipe_value_q;
     logic signed [COEF_W-1:0] pipe_coef_q;
+    logic [2:0] mul_term_idx_q;
 
     function automatic logic signed [CALC_W-1:0] sx(input logic signed [OUT_W-1:0] value);
         sx = $signed({{(CALC_W-OUT_W){value[OUT_W-1]}}, value});
@@ -144,8 +141,190 @@ module dwt_2d_97_frame #(
         resize_to_out = $signed(value[OUT_W-1:0]);
     endfunction
 
-    function automatic logic signed [PROD_W-1:0] sx_part(input logic signed [PART_W-1:0] value);
-        sx_part = $signed({{(PROD_W-PART_W){value[PART_W-1]}}, value});
+    function automatic logic signed [PROD_W-1:0] sx_product_value(input logic signed [CALC_W-1:0] value);
+        sx_product_value = $signed({{(PROD_W-CALC_W){value[CALC_W-1]}}, value});
+    endfunction
+
+    function automatic logic is_alpha_op(input op_e op);
+        case (op)
+            OP_ROW_P1,
+            OP_COL_L_P1,
+            OP_COL_H_P1: is_alpha_op = 1'b1;
+            default: is_alpha_op = 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic is_beta_op(input op_e op);
+        case (op)
+            OP_ROW_U1,
+            OP_COL_L_U1,
+            OP_COL_H_U1: is_beta_op = 1'b1;
+            default: is_beta_op = 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic is_gamma_op(input op_e op);
+        case (op)
+            OP_ROW_P2,
+            OP_COL_L_P2,
+            OP_COL_H_P2: is_gamma_op = 1'b1;
+            default: is_gamma_op = 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic is_delta_op(input op_e op);
+        case (op)
+            OP_ROW_U2,
+            OP_COL_L_U2,
+            OP_COL_H_U2: is_delta_op = 1'b1;
+            default: is_delta_op = 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic is_k_op(input op_e op);
+        case (op)
+            OP_ROW_SCALE_L,
+            OP_COL_L_SCALE_LL,
+            OP_COL_H_SCALE_HL: is_k_op = 1'b1;
+            default: is_k_op = 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic is_k_inv_op(input op_e op);
+        case (op)
+            OP_ROW_SCALE_H,
+            OP_COL_L_SCALE_LH,
+            OP_COL_H_SCALE_HH: is_k_inv_op = 1'b1;
+            default: is_k_inv_op = 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic [2:0] csd_term_count(input op_e op);
+        if (is_alpha_op(op) || is_k_op(op)) begin
+            csd_term_count = 3'd7;
+        end else if (is_delta_op(op) || is_k_inv_op(op)) begin
+            csd_term_count = 3'd5;
+        end else begin
+            csd_term_count = 3'd4;
+        end
+    endfunction
+
+    function automatic logic [4:0] csd_term_shift(input op_e op, input logic [2:0] index);
+        if (is_alpha_op(op)) begin
+            case (index)
+                3'd0: csd_term_shift = 5'd0;
+                3'd1: csd_term_shift = 5'd2;
+                3'd2: csd_term_shift = 5'd7;
+                3'd3: csd_term_shift = 5'd9;
+                3'd4: csd_term_shift = 5'd11;
+                3'd5: csd_term_shift = 5'd13;
+                default: csd_term_shift = 5'd15;
+            endcase
+        end else if (is_beta_op(op)) begin
+            case (index)
+                3'd0: csd_term_shift = 5'd2;
+                3'd1: csd_term_shift = 5'd5;
+                3'd2: csd_term_shift = 5'd7;
+                default: csd_term_shift = 5'd10;
+            endcase
+        end else if (is_gamma_op(op)) begin
+            case (index)
+                3'd0: csd_term_shift = 5'd1;
+                3'd1: csd_term_shift = 5'd7;
+                3'd2: csd_term_shift = 5'd11;
+                default: csd_term_shift = 5'd14;
+            endcase
+        end else if (is_delta_op(op)) begin
+            case (index)
+                3'd0: csd_term_shift = 5'd1;
+                3'd1: csd_term_shift = 5'd5;
+                3'd2: csd_term_shift = 5'd7;
+                3'd3: csd_term_shift = 5'd10;
+                default: csd_term_shift = 5'd13;
+            endcase
+        end else if (is_k_op(op)) begin
+            case (index)
+                3'd0: csd_term_shift = 5'd0;
+                3'd1: csd_term_shift = 5'd2;
+                3'd2: csd_term_shift = 5'd4;
+                3'd3: csd_term_shift = 5'd7;
+                3'd4: csd_term_shift = 5'd9;
+                3'd5: csd_term_shift = 5'd11;
+                default: csd_term_shift = 5'd14;
+            endcase
+        end else begin
+            case (index)
+                3'd0: csd_term_shift = 5'd2;
+                3'd1: csd_term_shift = 5'd4;
+                3'd2: csd_term_shift = 5'd6;
+                3'd3: csd_term_shift = 5'd11;
+                default: csd_term_shift = 5'd14;
+            endcase
+        end
+    endfunction
+
+    function automatic logic csd_term_negative(input op_e op, input logic [2:0] index);
+        if (is_alpha_op(op)) begin
+            case (index)
+                3'd1,
+                3'd4,
+                3'd6: csd_term_negative = 1'b1;
+                default: csd_term_negative = 1'b0;
+            endcase
+        end else if (is_beta_op(op)) begin
+            case (index)
+                3'd0,
+                3'd3: csd_term_negative = 1'b1;
+                default: csd_term_negative = 1'b0;
+            endcase
+        end else if (is_gamma_op(op)) begin
+            csd_term_negative = (index == 3'd2);
+        end else if (is_delta_op(op)) begin
+            case (index)
+                3'd1,
+                3'd3: csd_term_negative = 1'b1;
+                default: csd_term_negative = 1'b0;
+            endcase
+        end else if (is_k_op(op)) begin
+            case (index)
+                3'd0,
+                3'd3: csd_term_negative = 1'b1;
+                default: csd_term_negative = 1'b0;
+            endcase
+        end else begin
+            csd_term_negative = (index != 3'd4);
+        end
+    endfunction
+
+    function automatic logic signed [PROD_W-1:0] csd_term_value(
+        input logic signed [CALC_W-1:0] value,
+        input op_e op,
+        input logic [2:0] index
+    );
+        logic signed [PROD_W-1:0] x;
+        begin
+            x = sx_product_value(value);
+            csd_term_value = x <<< csd_term_shift(op, index);
+        end
+    endfunction
+
+    function automatic logic signed [PROD_W-1:0] csd_accumulate_next(
+        input logic signed [PROD_W-1:0] acc,
+        input logic signed [CALC_W-1:0] value,
+        input op_e op,
+        input logic [2:0] index
+    );
+        logic signed [PROD_W-1:0] term;
+        begin
+            term = csd_term_value(value, op, index);
+            csd_accumulate_next = csd_term_negative(op, index) ? (acc - term) : (acc + term);
+        end
+    endfunction
+
+    function automatic logic csd_term_last(input op_e op, input logic [2:0] index);
+        begin
+            csd_term_last = (index == (csd_term_count(op) - 3'd1));
+        end
     endfunction
 
     function automatic logic signed [OUT_W-1:0] round_q14_product(
@@ -304,10 +483,10 @@ module dwt_2d_97_frame #(
             op_q <= OP_ROW_P1;
             pipe_base_q <= '0;
             pipe_product_q <= '0;
-            pipe_product_lo_q <= '0;
-            pipe_product_hi_q <= '0;
+            pipe_product_full_q <= '0;
             pipe_value_q <= '0;
             pipe_coef_q <= '0;
+            mul_term_idx_q <= '0;
             x_q <= '0;
             y_q <= '0;
             writer_start_q <= 1'b0;
@@ -351,21 +530,27 @@ module dwt_2d_97_frame #(
                 end
 
                 ST_MUL: begin
-                    logic signed [COEF_LO_W-1:0] coef_lo;
-                    logic signed [COEF_HI_W-1:0] coef_hi;
-
-                    coef_lo = $signed({1'b0, pipe_coef_q[COEF_SPLIT-1:0]});
-                    coef_hi = $signed(pipe_coef_q[COEF_W-1:COEF_SPLIT]);
-                    pipe_product_lo_q <= pipe_value_q * coef_lo;
-                    pipe_product_hi_q <= pipe_value_q * coef_hi;
+                    pipe_product_full_q <= '0;
+                    mul_term_idx_q <= '0;
                     state_q <= ST_MUL_ACC;
                 end
 
                 ST_MUL_ACC: begin
-                    logic signed [PROD_W-1:0] product;
+                    pipe_product_full_q <= csd_accumulate_next(
+                        pipe_product_full_q,
+                        pipe_value_q,
+                        op_q,
+                        mul_term_idx_q
+                    );
+                    if (csd_term_last(op_q, mul_term_idx_q)) begin
+                        state_q <= ST_MUL_ROUND;
+                    end else begin
+                        mul_term_idx_q <= mul_term_idx_q + 3'd1;
+                    end
+                end
 
-                    product = sx_part(pipe_product_lo_q) + (sx_part(pipe_product_hi_q) <<< COEF_SPLIT);
-                    pipe_product_q <= round_q14_product(product);
+                ST_MUL_ROUND: begin
+                    pipe_product_q <= round_q14_product(pipe_product_full_q);
                     state_q <= ST_WRITE;
                 end
 
