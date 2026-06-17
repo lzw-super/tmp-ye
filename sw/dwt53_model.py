@@ -109,6 +109,45 @@ def dwt53_forward_2d(image):
     return {"LL": ll, "LH": lh, "HL": hl, "HH": hh}
 
 
+def dwt53_forward_multilevel_2d(image, levels=2):
+    if levels < 1:
+        raise ValueError("levels must be positive")
+
+    level_results = []
+    current = image
+    for _level in range(1, levels + 1):
+        subbands = dwt53_forward_2d(current)
+        level_results.append(subbands)
+        current = subbands["LL"]
+
+    order = []
+    bands = {}
+
+    deepest = levels
+    deepest_bands = level_results[-1]
+    for band in ("LL", "LH", "HL", "HH"):
+        name = f"{band}{deepest}"
+        order.append(name)
+        bands[name] = deepest_bands[band]
+
+    for level in range(levels - 1, 0, -1):
+        for band in ("LH", "HL", "HH"):
+            name = f"{band}{level}"
+            order.append(name)
+            bands[name] = level_results[level - 1][band]
+
+    packed = []
+    for name in order:
+        packed.extend(flatten_row_major(bands[name]))
+
+    return {
+        "levels": level_results,
+        "order": order,
+        "bands": bands,
+        "packed": packed,
+    }
+
+
 def dwt53_inverse_2d(subbands, width, height):
     if width < 1 or height < 1:
         raise ValueError("width and height must be positive")
@@ -171,6 +210,27 @@ def subband_shapes(width, height):
     }
 
 
+def multilevel_subband_shapes(width, height, levels=2):
+    if levels < 1:
+        raise ValueError("levels must be positive")
+
+    level_shapes = []
+    current_w = width
+    current_h = height
+    for _level in range(1, levels + 1):
+        shapes = subband_shapes(current_w, current_h)
+        level_shapes.append(shapes)
+        current_h, current_w = shapes["LL"]
+
+    ordered = {}
+    for band, shape in level_shapes[-1].items():
+        ordered[f"{band}{levels}"] = shape
+    for level in range(levels - 1, 0, -1):
+        for band in ("LH", "HL", "HH"):
+            ordered[f"{band}{level}"] = level_shapes[level - 1][band]
+    return ordered
+
+
 def flatten_row_major(matrix):
     return [value for row in matrix for value in row]
 
@@ -208,6 +268,46 @@ def write_case_vectors(image, out_dir, case_name, in_w=8, work_w=12):
         path = out_dir / f"{case_name}_{band.lower()}_exp.hex"
         paths[band] = path
         _write_hex_lines(path, flatten_row_major(subbands[band]), work_w, work_digits)
+
+    return paths
+
+
+def write_multilevel_case_vectors(image, out_dir, case_name, levels=2, in_w=8, work_w=12):
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    height = len(image)
+    width = len(image[0]) if height else 0
+    result = dwt53_forward_multilevel_2d(image, levels=levels)
+    shapes = multilevel_subband_shapes(width, height, levels=levels)
+
+    input_digits = _hex_digits(in_w)
+    work_digits = _hex_digits(work_w)
+    paths = {
+        "meta": out_dir / f"{case_name}_meta.txt",
+        "input": out_dir / f"{case_name}_input.hex",
+    }
+
+    meta = [
+        f"WIDTH={width}",
+        f"HEIGHT={height}",
+        f"IN_W={in_w}",
+        f"WORK_W={work_w}",
+        f"LEVELS={levels}",
+        "BOUNDARY=edge_repeat_on_split_sequences",
+        f"SUBBAND_ORDER={','.join(result['order'])}",
+    ]
+    for name in result["order"]:
+        rows, cols = shapes[name]
+        meta.append(f"{name}_HEIGHT={rows}")
+        meta.append(f"{name}_WIDTH={cols}")
+    paths["meta"].write_text("\n".join(meta) + "\n")
+
+    _write_hex_lines(paths["input"], flatten_row_major(image), in_w, input_digits)
+    for name in result["order"]:
+        path = out_dir / f"{case_name}_{name.lower()}_exp.hex"
+        paths[name] = path
+        _write_hex_lines(path, flatten_row_major(result["bands"][name]), work_w, work_digits)
 
     return paths
 
@@ -253,6 +353,10 @@ def _self_test():
         restored = dwt53_inverse_2d(subbands, width=width, height=height)
         if restored != image:
             raise AssertionError(f"2D reconstruct mismatch {height}x{width}")
+
+        multilevel = dwt53_forward_multilevel_2d(image, levels=2)
+        if len(multilevel["packed"]) != (width * height):
+            raise AssertionError(f"2-level packed count mismatch {height}x{width}")
 
 
 def _demo_image(width, height, seed):

@@ -27,8 +27,14 @@ FILELIST_IDWT_2D = filelist_idwt_2d.f
 SIMV_IDWT_2D = simv_idwt_2d
 LOG_IDWT_2D_COMPILE = compile_idwt_2d.log
 LOG_IDWT_2D_RUN = run_idwt_2d.log
+TOP_2D_MULTILEVEL = tb_dwt_2d_multilevel_vectors
+FILELIST_2D_MULTILEVEL = filelist_2d_multilevel.f
+SIMV_2D_MULTILEVEL = simv_2d_multilevel
+LOG_2D_MULTILEVEL_COMPILE = compile_2d_multilevel.log
+LOG_2D_MULTILEVEL_RUN = run_2d_multilevel.log
 VECTOR_CASE ?= ../sw/vectors/case_002_random_8x8
 VECTOR_CASE_LIST ?= vector_cases.txt
+MULTILEVEL_VECTOR_CASE_LIST ?= multilevel_vector_cases.txt
 
 VCS_COMPILE_OPTS = \
 	-full64 \
@@ -38,7 +44,7 @@ VCS_COMPILE_OPTS = \
 	-debug_acc+all \
 	-kdb
 
-.PHONY: all vcs_1d run_1d vcs_2d run_2d vcs_2d_vectors run_2d_vectors vcs_top run_top vcs_idwt_2d run_idwt_2d regression regression_vectors list clean
+.PHONY: all vcs_1d run_1d vcs_2d run_2d vcs_2d_vectors run_2d_vectors vcs_top run_top vcs_idwt_2d run_idwt_2d vcs_2d_multilevel run_2d_multilevel regression regression_vectors list clean
 
 all: regression
 
@@ -87,5 +93,11 @@ vcs_idwt_2d: pthread_yield_shim.o
 run_idwt_2d: vcs_idwt_2d
 	./$(SIMV_IDWT_2D) +CASE_LIST=$(VECTOR_CASE_LIST) -l $(LOG_IDWT_2D_RUN)
 
+vcs_2d_multilevel: pthread_yield_shim.o
+	$(VCS) $(VCS_COMPILE_OPTS) -l $(LOG_2D_MULTILEVEL_COMPILE) -top $(TOP_2D_MULTILEVEL) -f $(FILELIST_2D_MULTILEVEL) pthread_yield_shim.o -o $(SIMV_2D_MULTILEVEL)
+
+run_2d_multilevel: vcs_2d_multilevel
+	./$(SIMV_2D_MULTILEVEL) +CASE_LIST=$(MULTILEVEL_VECTOR_CASE_LIST) -l $(LOG_2D_MULTILEVEL_RUN)
+
 clean:
-	rm -rf csrc simv simv.daidir simv_1d simv_1d.daidir simv_2d simv_2d.daidir simv_2d_vectors simv_2d_vectors.daidir simv_top simv_top.daidir simv_idwt_2d simv_idwt_2d.daidir ucli.key *.log *.vpd *.fsdb *.key DVEfiles verdiLog novas.* *.o
+	rm -rf csrc simv simv.daidir simv_1d simv_1d.daidir simv_2d simv_2d.daidir simv_2d_vectors simv_2d_vectors.daidir simv_top simv_top.daidir simv_idwt_2d simv_idwt_2d.daidir simv_2d_multilevel simv_2d_multilevel.daidir ucli.key *.log *.vpd *.fsdb *.key DVEfiles verdiLog novas.* *.o

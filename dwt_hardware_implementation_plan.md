@@ -1,6 +1,6 @@
 # DWT 硬件设计实现文档
 
-整理日期：2026-06-16  
+整理日期：2026-06-17
 关联文档：[dwt_hardware_algorithm_document.md](dwt_hardware_algorithm_document.md)  
 目标：在正式硬件化设计前，先完成软件算法功能验证，再按可综合 RTL 的方式实现 CDF 5/3 2D DWT，并通过 VCS 前端仿真和 Design Compiler + Nangate45 工艺库完成前端综合检查。
 
@@ -31,6 +31,7 @@
   -> dwt_top 顶层 stream 协议封装 + VCS/DC 前端验证
   -> subband writer 模块化拆分 + DWT 回归
   -> IDWT 软件/RTL 反变换 + VCS/DC 前端验证
+  -> 2-level DWT 软件/vector/RTL wrapper + VCS/DC 前端验证
 ```
 
 后续扩展仍然限定在前端验证范围内：
@@ -53,7 +54,7 @@
 | V8 | line-based 低缓存架构 | 与 frame-based/golden 输出一致，DC 资源显著下降 |
 | V9 | CDF 9/7 定点版本 | 固定位宽误差在软件模型约束内，VCS/DC 前端通过 |
 
-截至 2026-06-16，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环。下一步建议推进 V7 多级 DWT 或 V8 line-based 低缓存架构。
+截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证。下一步建议推进 V8 line-based 低缓存架构。
 
 仍不作为本项目前端阶段目标：
 
@@ -1202,28 +1203,98 @@ DC 绿灯命令：
 
 ### 阶段 L：多级 2D DWT
 
-- [ ] 软件模型支持 `levels=2`，只对上一级 `LL` 继续分解。
-- [ ] 向量生成脚本输出多级子带 meta，明确每一级 `LL/LH/HL/HH` 尺寸和 packed 顺序。
-- [ ] RTL 增加 `cfg_levels`，第一阶段只要求 `LEVELS_MAX=2`。
-- [ ] frame-based RTL 复用现有 2D DWT datapath，对 `LL1` 区域执行第二级分解。
-- [ ] testbench 检查每一级输出数量、顺序和数据。
-- [ ] DC wrapper 固定 `LEVELS_MAX=2`，记录面积和时序变化。
+- [x] 软件模型支持 `levels=2`，只对上一级 `LL` 继续分解。
+- [x] 向量生成脚本输出多级子带 meta，明确每一级 `LL/LH/HL/HH` 尺寸和 packed 顺序。
+- [x] RTL 新增固定 2-level wrapper `dwt_2d_multilevel`。本阶段暂不修改一级 `dwt_2d_frame` 接口，也不增加 runtime `cfg_levels`，避免扰动既有一级回归。
+- [x] frame-based RTL 复用两套现有 2D DWT datapath：level1 处理原图，level2 只处理 `LL1`。
+- [x] testbench 检查每一级输出数量、顺序和数据。
+- [x] DC wrapper 固定 2-level、`MAX_W=5`、`MAX_H=5`，记录面积和时序变化。
 
-建议验收命令：
+阶段 L 已添加/修改代码：
+
+| 文件 | 内容 |
+|---|---|
+| `sw/dwt53_model.py` | 新增 `dwt53_forward_multilevel_2d()`、`multilevel_subband_shapes()`、`write_multilevel_case_vectors()` |
+| `sw/test_dwt53_model.py` | 新增 2-level packing、shape、vector 写文件单元测试 |
+| `sw/gen_vectors.py` | 新增 `--cases multilevel`，生成 8x8、9x7、16x14、17x15 四个 2-level case |
+| `sw/vectors/case_*_multilevel_*` | 新增 2-level golden vector，输出顺序为 `LL2/LH2/HL2/HH2/LH1/HL1/HH1` |
+| `rtl/dwt_2d_multilevel.sv` | 新增固定 2-level frame-based wrapper，缓存 `LL1` 和一级细节，再将 `LL1` 喂入第二套 `dwt_2d_frame` |
+| `tb/tb_dwt_2d_multilevel_vectors.sv` | 新增 multilevel vector-driven 自检 testbench，使用 3-bit band 编码检查七段 packed 输出 |
+| `sim/filelist_2d_multilevel.f` | 新增 multilevel VCS 源文件列表 |
+| `sim/multilevel_vector_cases.txt` | 新增 multilevel case list |
+| `sim/Makefile` | 新增 `vcs_2d_multilevel`、`run_2d_multilevel` 目标 |
+| `syn/dc/dwt_2d_multilevel_syn_top.sv` | 新增 DC-only 5x5 multilevel wrapper |
+| `syn/dc/Makefile` | 新增 `synth_2d_multilevel` 目标，使用标准 `compile` |
+
+阶段 L 实现说明：
+
+- 软件多级 packed 顺序采用常见递归 LL 优先格式：最深层完整四子带 `LL2/LH2/HL2/HH2`，再输出父级细节 `LH1/HL1/HH1`。packed 总样本数仍等于原图 `width * height`。
+- RTL wrapper 保持一级 `dwt_2d_frame` 不变。level1 输出时缓存 `LL1` 到 `ll1_mem`，将 `LH1/HL1/HH1` 写入最终输出缓存；level1 完成后启动 level2，输入 `LL1` 并把 level2 四子带写到最终输出缓存前段。
+- `out_band` 在 multilevel wrapper 中扩展为 3-bit：`0=LL2`、`1=LH2`、`2=HL2`、`3=HH2`、`4=LH1`、`5=HL1`、`6=HH1`。
+- VCS 调试中发现 multilevel wrapper 比一级模块多一拍内部 start 延迟，原 testbench 驱动方式会让第 0 个样本多保持一拍。已将 multilevel testbench 输入 driver 改为先稳定 `in_valid/in_data`，再在 `in_ready` 握手后推进下一个样本。
+- DC 曾尝试 8x8 `compile_ultra`，但双 frame-based 寄存器阵列综合耗时偏长；本阶段把 DC wrapper 收敛为 5x5 标准 `compile` smoke test。17x15 多级功能覆盖仍由 VCS 完成。
+
+阶段 L 验收命令：
 
 ```bash
 python3 sw/gen_vectors.py --out sw/vectors --cases multilevel --seed 1
 make -C sim clean run_2d_multilevel
-make -C syn/dc clean synth_2d_multilevel check_no_ver318
+make -C syn/dc clean synth_2d_multilevel
+make -C syn/dc check_no_ver318
 ```
 
-阶段 L 通过标准：
+阶段 L 验证记录：
 
 ```text
-2-level VCS 输出与 golden vector 一致
-一级模式仍保持原有 regression PASS
-DC compile 完成并记录面积增长
+日期：2026-06-17
+软件红灯命令：
+  python3 -m unittest discover -s sw
+红灯结果：
+  ImportError: cannot import name 'dwt53_forward_multilevel_2d'
+
+软件绿灯命令：
+  python3 -m unittest discover -s sw
+  python3 sw/dwt53_model.py --self-test
+结果：
+  Ran 13 tests
+  OK
+  PASS: dwt53_model self-test
+
+VCS 红灯命令：
+  make -C sim clean run_2d_multilevel
+红灯结果：
+  Source file "../rtl/dwt_2d_multilevel.sv" cannot be opened
+
+VCS 调试记录：
+  初版 wrapper/testbench 在 checker_9x7 出现 mismatch，软件模拟确认实际等效输入流为前插一个旧 0。
+  根因是 testbench 输入 driver 未覆盖 wrapper 额外 start 延迟；修复 driver 后保持输入数据到真实 ready/valid 握手完成。
+
+VCS 绿灯命令：
+  make -C sim clean run_2d_multilevel
+结果：
+  [CASE] ../sw/vectors/case_000_multilevel_zero_8x8 width=8 height=8 levels=2
+  [CASE] ../sw/vectors/case_001_multilevel_checker_9x7 width=9 height=7 levels=2
+  [CASE] ../sw/vectors/case_002_multilevel_random_16x14 width=16 height=14 levels=2
+  [CASE] ../sw/vectors/case_003_multilevel_ramp_17x15 width=17 height=15 levels=2
+  [PASS] tb_dwt_2d_multilevel_vectors cases=4 checked=606 mismatches=0
+
+DC 命令：
+  make -C syn/dc clean synth_2d_multilevel
+  make -C syn/dc check_no_ver318
+结果：
+  INFO: DC synthesis completed for dwt_2d_multilevel_syn_top
+  check_no_ver318 未匹配到 VER-318
+  report_constraint: This design has no violated constraints.
+  report_qor: setup violating paths 0, hold violating paths 0
 ```
+
+阶段 L DC 结果：
+
+| top | 参数 | compile | critical path | setup slack | cell area | cells | sequential cells | constraint |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `dwt_2d_multilevel_syn_top` | `MAX_W=5, MAX_H=5, fixed 2-level` | `compile` | 2.55ns | 7.21ns | 47503.343500 | 23243 | 5029 | 无 violated constraints |
+
+说明：多级版本当前为功能验证导向的 frame-based wrapper，包含两套一级 DWT datapath 以及 `LL1/final output` 缓存。5x5 DC 面积明显高于单级小尺寸 wrapper，属于预期结果；后续若面向真实资源优化，应优先推进阶段 M 的 line-based/memory wrapper 架构。
 
 ### 阶段 M：line-based 低缓存架构探索
 
@@ -1322,12 +1393,11 @@ PASS/FAIL 摘要
 
 | 优先级 | 阶段 | 原因 |
 |---:|---|---|
-| 1 | L：多级 DWT | 在一级 DWT 和 IDWT 稳定后扩展功能 |
-| 2 | M：line-based | 面向真实硬件资源优化，设计风险最高，但也是降低 frame buffer 面积的关键 |
-| 3 | J/M：frame memory 完整端口化 | 需要与 line-based 或 SRAM wrapper 一起定义多读口/时序边界 |
-| 4 | N：CDF 9/7 | 引入定点乘法和误差模型，需单独稳定规格 |
+| 1 | M：line-based | 面向真实硬件资源优化，设计风险最高，但也是降低 frame buffer 面积的关键 |
+| 2 | J/M：frame memory 完整端口化 | 需要与 line-based 或 SRAM wrapper 一起定义多读口/时序边界 |
+| 3 | N：CDF 9/7 | 引入定点乘法和误差模型，需单独稳定规格 |
 
-已完成的 G/H/I/J/K 阶段后续作为回归基线维护，不再列为下一步开发优先级。
+已完成的 G/H/I/J/K/L 阶段后续作为回归基线维护，不再列为下一步开发优先级。
 
 本项目继续保持前端边界：
 
@@ -1344,6 +1414,7 @@ PASS/FAIL 摘要
 ```bash
 python3 sw/dwt53_model.py --self-test
 python3 sw/gen_vectors.py --out sw/vectors --cases basic,random,odd
+python3 sw/gen_vectors.py --out sw/vectors --cases multilevel --seed 1
 ```
 
 VCS 阶段：
@@ -1357,6 +1428,7 @@ make -C sim run_2d_vectors VECTOR_CASE=../sw/vectors/case_002_random_8x8
 make -C sim regression_vectors
 make -C sim run_top
 make -C sim run_idwt_2d
+make -C sim run_2d_multilevel
 ```
 
 DC 阶段：
@@ -1367,6 +1439,7 @@ make -C syn/dc synth_5x3
 make -C syn/dc synth_17x15
 make -C syn/dc synth_top
 make -C syn/dc synth_idwt_2d
+make -C syn/dc synth_2d_multilevel
 make -C syn/dc synth_matrix
 make -C syn/dc check_no_ver318
 ```
@@ -1374,10 +1447,6 @@ make -C syn/dc check_no_ver318
 后续阶段目标命令：
 
 ```bash
-# 阶段 L
-make -C sim run_2d_multilevel
-make -C syn/dc synth_2d_multilevel
-
 # 阶段 M
 make -C sim run_2d_line_vectors
 make -C syn/dc synth_2d_line

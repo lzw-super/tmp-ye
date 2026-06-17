@@ -1,0 +1,4 @@
+../sw/vectors/case_000_multilevel_zero_8x8
+../sw/vectors/case_001_multilevel_checker_9x7
+../sw/vectors/case_002_multilevel_random_16x14
+../sw/vectors/case_003_multilevel_ramp_17x15
