@@ -45,6 +45,7 @@ set_app_var link_library [concat "*" $target_library]
 
 set RTL_FILES [list \
     "$PROJECT_ROOT/rtl/dwt_pkg.sv" \
+    "$PROJECT_ROOT/rtl/dwt_subband_writer.sv" \
     "$PROJECT_ROOT/rtl/dwt_2d_frame.sv" \
 ]
 

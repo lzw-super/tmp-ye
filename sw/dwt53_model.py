@@ -109,6 +109,53 @@ def dwt53_forward_2d(image):
     return {"LL": ll, "LH": lh, "HL": hl, "HH": hh}
 
 
+def dwt53_inverse_2d(subbands, width, height):
+    if width < 1 or height < 1:
+        raise ValueError("width and height must be positive")
+    for band in ("LL", "LH", "HL", "HH"):
+        if band not in subbands:
+            raise ValueError(f"missing subband {band}")
+
+    shapes = subband_shapes(width, height)
+    for band, (rows, cols) in shapes.items():
+        values = subbands[band]
+        if len(values) != rows:
+            raise ValueError(f"{band} row mismatch: {len(values)} != {rows}")
+        if any(len(row) != cols for row in values):
+            raise ValueError(f"{band} column mismatch")
+
+    low_w = (width + 1) // 2
+    high_w = width // 2
+    low_h = (height + 1) // 2
+    high_h = height // 2
+    ll = subbands["LL"]
+    lh = subbands["LH"]
+    hl = subbands["HL"]
+    hh = subbands["HH"]
+
+    row_low = [[0 for _ in range(low_w)] for _ in range(height)]
+    row_high = [[0 for _ in range(high_w)] for _ in range(height)]
+
+    for x in range(low_w):
+        low_col = [ll[y][x] for y in range(low_h)]
+        high_col = [lh[y][x] for y in range(high_h)]
+        col = dwt53_inverse_1d(low_col, high_col)
+        for y, value in enumerate(col):
+            row_low[y][x] = value
+
+    for x in range(high_w):
+        low_col = [hl[y][x] for y in range(low_h)]
+        high_col = [hh[y][x] for y in range(high_h)]
+        col = dwt53_inverse_1d(low_col, high_col)
+        for y, value in enumerate(col):
+            row_high[y][x] = value
+
+    restored = []
+    for y in range(height):
+        restored.append(dwt53_inverse_1d(row_low[y], row_high[y]))
+    return restored
+
+
 def subband_shapes(width, height):
     if width < 1 or height < 1:
         raise ValueError("width and height must be positive")
@@ -203,6 +250,9 @@ def _self_test():
             elif any(len(row) != expected_cols for row in values):
                 actual_cols = [len(row) for row in values]
                 raise AssertionError(f"{band} column mismatch {height}x{width}: {actual_cols} != {expected_cols}")
+        restored = dwt53_inverse_2d(subbands, width=width, height=height)
+        if restored != image:
+            raise AssertionError(f"2D reconstruct mismatch {height}x{width}")
 
 
 def _demo_image(width, height, seed):

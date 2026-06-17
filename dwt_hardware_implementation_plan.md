@@ -29,6 +29,8 @@
   -> golden vector 自动读取回归
   -> 17x15 参数规模 VCS/DC 前端验证
   -> dwt_top 顶层 stream 协议封装 + VCS/DC 前端验证
+  -> subband writer 模块化拆分 + DWT 回归
+  -> IDWT 软件/RTL 反变换 + VCS/DC 前端验证
 ```
 
 后续扩展仍然限定在前端验证范围内：
@@ -51,7 +53,7 @@
 | V8 | line-based 低缓存架构 | 与 frame-based/golden 输出一致，DC 资源显著下降 |
 | V9 | CDF 9/7 定点版本 | 固定位宽误差在软件模型约束内，VCS/DC 前端通过 |
 
-截至 2026-06-16，V2/V3/V4 已实现并完成 VCS + DC 前端验证；下一步建议从 V5 的模块化拆分开始推进。
+截至 2026-06-16，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环。下一步建议推进 V7 多级 DWT 或 V8 line-based 低缓存架构。
 
 仍不作为本项目前端阶段目标：
 
@@ -1049,53 +1051,154 @@ DC 绿灯命令：
 
 ### 阶段 J：模块化拆分 frame memory 和 subband writer
 
-- [ ] 从 `dwt_2d_frame.sv` 拆出 frame/intermediate/subband storage 的访问边界。
-- [ ] 新建 `rtl/dwt_frame_mem.sv`，保留寄存器数组实现作为前端可综合模型。
-- [ ] 新建 `rtl/dwt_subband_writer.sv`，负责 `LL -> LH -> HL -> HH` row-major 输出。
-- [ ] `dwt_2d_frame.sv` 只保留行列 DWT 调度和控制状态机。
-- [ ] 保持接口行为不变，原有 directed 和 vector testbench 不修改期望数据。
-- [ ] DC 报告与拆分前比较：cell area、critical path、warning 不出现非预期退化。
+- [x] 新建 `rtl/dwt_subband_writer.sv`，负责 `LL -> LH -> HL -> HH` row-major 输出、输出地址计数和空子带跳过。
+- [x] 将 `dwt_subband_writer` 接入 `dwt_2d_frame.sv`，从主 DWT 状态机中移出输出 band/counter 逻辑。
+- [x] 新建 `rtl/dwt_frame_mem.sv`，保留 banked 寄存器数组形式，作为后续 memory wrapper/line-based 重构的可综合模型入口。
+- [x] 保持 `dwt_2d_frame` 外部接口不变，原有 directed 和 vector testbench 不修改期望数据。
+- [x] DC 报告与拆分前比较：compile 完成、无 `VER-318`、无 violated constraints。
+- [ ] 将 `image/row/subband` 全部内部数组替换为 `dwt_frame_mem` 端口化存储。该项涉及多读口和时序边界，保留到阶段 M 的 memory wrapper/line-based 架构中继续推进。
 
-建议验收命令：
+阶段 J 已添加/修改代码：
+
+| 文件 | 内容 |
+|---|---|
+| `rtl/dwt_subband_writer.sv` | 新增输出 writer，内部维护 `band/x/y`，对外产生 memory 读地址、`out_valid/out_band/out_data` 和 `done_pulse` |
+| `rtl/dwt_2d_frame.sv` | 移除内联输出 band 计数逻辑，改为在进入 `ST_OUTPUT` 时启动 `dwt_subband_writer` |
+| `rtl/dwt_frame_mem.sv` | 新增 banked 可综合寄存器数组模型，作为后续完整 storage 抽离的统一接口模板 |
+| `sim/filelist*.f` | 把 `dwt_subband_writer.sv` 加入 2D/vector/top 仿真源列表 |
+| `syn/dc/run_dc.tcl` | 把 `dwt_subband_writer.sv` 加入 DC 默认 analyze 源列表 |
+
+阶段 J 验收命令：
 
 ```bash
 make -C sim clean regression
 make -C sim clean regression_vectors
-make -C syn/dc clean synth_5x3 check_no_ver318
+make -C syn/dc synth_5x3
+make -C syn/dc check_no_ver318
 ```
 
-阶段 J 通过标准：
+阶段 J 验证记录：
 
 ```text
-拆分前后 VCS 输出逐点一致
-DC compile 完成，check_design 无严重错误
-面积/时序变化记录在阶段 J 验证记录中
+日期：2026-06-16
+VCS directed 命令：
+  make -C sim clean run_2d
+结果：
+  [PASS] tb_dwt_2d_frame checked=34 mismatches=0
+
+VCS vector 命令：
+  make -C sim clean regression_vectors
+结果：
+  [PASS] tb_dwt_2d_vectors cases=6 checked=764 mismatches=0
+
+DC 命令：
+  make -C syn/dc synth_5x3
+  make -C syn/dc check_no_ver318
+结果：
+  INFO: DC synthesis completed for dwt_2d_frame_syn_top
+  check_no_ver318 未匹配到 VER-318
+  report_constraint: This design has no violated constraints.
+  report_qor: setup violating paths 0, hold violating paths 0
 ```
+
+阶段 J DC 结果：
+
+| top | 参数 | compile | critical path | setup slack | cell area | cells | sequential cells | constraint |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `dwt_2d_frame_syn_top` | `MAX_W=5, MAX_H=3` | `compile_ultra` | 3.33ns | 6.43ns | 12115.501944 | 6285 | 1289 | 无 violated constraints |
+
+说明：writer 模块化后，DWT 5x3 面积从阶段 H 的 11585.629931 增至 12115.501944，主要来自独立 writer 的控制寄存器和跳空子带逻辑；setup slack 仍有 6.43ns，前端约束未违例。
 
 ### 阶段 K：IDWT 软件和 RTL 反变换
 
-- [ ] 在 `sw/dwt53_model.py` 中补齐 `idwt53_forward_2d` 或 `dwt53_inverse_2d`。
-- [ ] 增加软件测试：`idwt53_2d(dwt53_2d(image)) == image`。
-- [ ] 新增 `rtl/idwt_1d_53.sv` 或参数化复用 1D lifting 结构实现逆变换。
-- [ ] 新增 `rtl/idwt_2d_frame.sv`，按列逆变换再行逆变换恢复图像。
-- [ ] 新增 VCS testbench，读取 DWT 四子带并比较恢复图像。
-- [ ] 新增 DC wrapper，确认 IDWT RTL 可综合。
+- [x] 在 `sw/dwt53_model.py` 中补齐 `dwt53_inverse_2d`。
+- [x] 增加软件测试：`dwt53_inverse_2d(dwt53_forward_2d(image)) == image`。
+- [x] 在 `rtl/idwt_2d_frame.sv` 内以内联 1D inverse lifting 调度实现列逆变换和行逆变换。
+- [x] 新增 `rtl/idwt_2d_frame.sv`，按列逆变换再行逆变换恢复图像。
+- [x] 新增 VCS testbench，读取 DWT 四子带并比较恢复图像。
+- [x] 新增 DC wrapper，确认 IDWT RTL 可综合。
 
-建议验收命令：
+阶段 K 已添加/修改代码：
+
+| 文件 | 内容 |
+|---|---|
+| `sw/dwt53_model.py` | 新增 `dwt53_inverse_2d()`，并把 2D 正反重构加入 `--self-test` |
+| `sw/test_dwt53_model.py` | 新增 1x1、2x2、5x3、9x7、17x15 的 2D 正反重构单元测试 |
+| `rtl/idwt_2d_frame.sv` | 新增 frame-based IDWT RTL，加载 packed `LL/LH/HL/HH`，列逆恢复 `row_l/row_h`，行逆恢复 `image_mem` |
+| `tb/tb_idwt_2d_vectors.sv` | 新增 vector-driven IDWT 自检 testbench，读取已有 DWT expected 子带并比较原始 `input.hex` |
+| `sim/filelist_idwt_2d.f` | 新增 IDWT VCS 源文件列表 |
+| `sim/Makefile` | 新增 `vcs_idwt_2d`、`run_idwt_2d` 目标 |
+| `syn/dc/idwt_2d_frame_syn_top.sv` | 新增 DC-only IDWT wrapper，固定 `MAX_W=5`、`MAX_H=3` 做小规模综合 |
+| `syn/dc/Makefile` | 新增 `synth_idwt_2d` 目标 |
+
+阶段 K 实现说明：
+
+- 软件 `dwt53_inverse_2d()` 先用 `LL/LH` 逆列变换恢复 `row_low`，再用 `HL/HH` 逆列变换恢复 `row_high`，最后逐行调用 `dwt53_inverse_1d()` 恢复原图。
+- RTL `idwt_2d_frame` 采用与当前 DWT 一致的 frame-based 结构，便于直接复用现有向量和 DC 前端流程。
+- IDWT 输入顺序与 DWT 输出顺序一致：`LL -> LH -> HL -> HH`，testbench 同时驱动 `in_band`，RTL 若发现 band 顺序不匹配会置 `error`。
+- IDWT VCS 对输出按 row-major 与原始 `input.hex` 比较。输入图像为 8-bit unsigned，testbench 比较时零扩展到 12-bit signed 工作位宽。
+- DC wrapper 先固定 `5x3`，用于验证 RTL 可综合性；17x15 IDWT 综合可在后续需要中等尺寸 PPA 对比时再启用。
+
+阶段 K 验收命令：
 
 ```bash
 python3 -m unittest discover -s sw
 make -C sim clean run_idwt_2d
-make -C syn/dc clean synth_idwt_2d check_no_ver318
+make -C syn/dc synth_idwt_2d
+make -C syn/dc check_no_ver318
 ```
 
-阶段 K 通过标准：
+阶段 K 验证记录：
 
 ```text
-软件 2D 正反变换逐点重构
-RTL IDWT 输出逐点等于原始 input.hex
-DC IDWT wrapper 完成 compile
+日期：2026-06-16
+软件红灯命令：
+  python3 -m unittest discover -s sw
+红灯结果：
+  ImportError: cannot import name 'dwt53_inverse_2d'
+
+软件绿灯命令：
+  python3 -m unittest discover -s sw
+结果：
+  Ran 10 tests
+  OK
+
+VCS 红灯命令：
+  make -C sim clean run_idwt_2d
+红灯结果：
+  Source file "../rtl/idwt_2d_frame.sv" cannot be opened
+
+VCS 绿灯命令：
+  make -C sim clean run_idwt_2d
+结果：
+  [CASE] ../sw/vectors/case_000_zero_8x8 width=8 height=8
+  [CASE] ../sw/vectors/case_001_checker_9x7 width=9 height=7
+  [CASE] ../sw/vectors/case_002_random_8x8 width=8 height=8
+  [CASE] ../sw/vectors/case_005_ramp_17x15 width=17 height=15
+  [CASE] ../sw/vectors/case_006_impulse_corner_9x7 width=9 height=7
+  [CASE] ../sw/vectors/case_007_constant_17x15 width=17 height=15
+  [PASS] tb_idwt_2d_vectors cases=6 checked=764 mismatches=0
+
+DC 红灯记录：
+  idwt_2d_frame.sv:83/90 出现 2 条 VER-318
+修复：
+  将截位函数改为 signed 窄位宽直接赋值，输出改为 always_comb 默认清零后赋 signed memory 值。
+
+DC 绿灯命令：
+  make -C syn/dc synth_idwt_2d
+  make -C syn/dc check_no_ver318
+结果：
+  INFO: DC synthesis completed for idwt_2d_frame_syn_top
+  check_no_ver318 未匹配到 VER-318
+  report_constraint: This design has no violated constraints.
+  report_qor: setup violating paths 0, hold violating paths 0
 ```
+
+阶段 K DC 结果：
+
+| top | 参数 | compile | critical path | setup slack | cell area | cells | sequential cells | constraint |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `idwt_2d_frame_syn_top` | `MAX_W=5, MAX_H=3` | `compile_ultra` | 2.88ns | 6.87ns | 11233.179908 | 5586 | 1286 | 无 violated constraints |
 
 ### 阶段 L：多级 2D DWT
 
@@ -1219,13 +1322,12 @@ PASS/FAIL 摘要
 
 | 优先级 | 阶段 | 原因 |
 |---:|---|---|
-| 1 | J：模块化拆分 | 降低 `dwt_2d_frame.sv` 后续维护复杂度，并为 line-based/memory wrapper 做边界准备 |
-| 2 | K：IDWT | 建立正反链路，验证无损整数变换 |
-| 3 | L：多级 DWT | 在一级 DWT 稳定后扩展功能 |
-| 4 | M：line-based | 面向真实硬件资源优化，设计风险最高，但也是降低 frame buffer 面积的关键 |
-| 5 | N：CDF 9/7 | 引入定点乘法和误差模型，需单独稳定规格 |
+| 1 | L：多级 DWT | 在一级 DWT 和 IDWT 稳定后扩展功能 |
+| 2 | M：line-based | 面向真实硬件资源优化，设计风险最高，但也是降低 frame buffer 面积的关键 |
+| 3 | J/M：frame memory 完整端口化 | 需要与 line-based 或 SRAM wrapper 一起定义多读口/时序边界 |
+| 4 | N：CDF 9/7 | 引入定点乘法和误差模型，需单独稳定规格 |
 
-已完成的 G/H/I 阶段后续只作为回归基线维护，不再列为下一步开发优先级。
+已完成的 G/H/I/J/K 阶段后续作为回归基线维护，不再列为下一步开发优先级。
 
 本项目继续保持前端边界：
 
@@ -1254,6 +1356,7 @@ make -C sim regression
 make -C sim run_2d_vectors VECTOR_CASE=../sw/vectors/case_002_random_8x8
 make -C sim regression_vectors
 make -C sim run_top
+make -C sim run_idwt_2d
 ```
 
 DC 阶段：
@@ -1263,6 +1366,7 @@ make -C syn/dc synth
 make -C syn/dc synth_5x3
 make -C syn/dc synth_17x15
 make -C syn/dc synth_top
+make -C syn/dc synth_idwt_2d
 make -C syn/dc synth_matrix
 make -C syn/dc check_no_ver318
 ```
@@ -1270,10 +1374,6 @@ make -C syn/dc check_no_ver318
 后续阶段目标命令：
 
 ```bash
-# 阶段 K
-make -C sim run_idwt_2d
-make -C syn/dc synth_idwt_2d
-
 # 阶段 L
 make -C sim run_2d_multilevel
 make -C syn/dc synth_2d_multilevel

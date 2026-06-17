@@ -56,9 +56,14 @@ module dwt_2d_frame #(
 
     logic [X_W-1:0] x_q;
     logic [Y_W-1:0] y_q;
-    logic [1:0] out_band_q;
-    logic [X_W-1:0] out_x_q;
-    logic [Y_W-1:0] out_y_q;
+    logic writer_start_q;
+    logic writer_done;
+    logic [X_W-1:0] writer_x;
+    logic [Y_W-1:0] writer_y;
+    logic signed [OUT_W-1:0] writer_ll_data;
+    logic signed [OUT_W-1:0] writer_lh_data;
+    logic signed [OUT_W-1:0] writer_hl_data;
+    logic signed [OUT_W-1:0] writer_hh_data;
 
     logic signed [OUT_W-1:0] image_mem [0:MAX_H-1][0:MAX_W-1];
     logic signed [OUT_W-1:0] row_l_mem [0:MAX_H-1][0:MAX_W-1];
@@ -84,41 +89,40 @@ module dwt_2d_frame #(
     assign busy = (state_q != ST_IDLE) && (state_q != ST_DONE);
     assign done = (state_q == ST_DONE);
 
-    always_comb begin
-        out_valid = 1'b0;
-        out_data = '0;
-        out_band = out_band_q;
+    assign writer_ll_data = ll_mem[writer_y][writer_x];
+    assign writer_lh_data = lh_mem[writer_y][writer_x];
+    assign writer_hl_data = hl_mem[writer_y][writer_x];
+    assign writer_hh_data = hh_mem[writer_y][writer_x];
 
-        if (state_q == ST_OUTPUT) begin
-            out_valid = 1'b1;
-            unique case (out_band_q)
-                2'd0: begin
-                    out_data = ll_mem[out_y_q][out_x_q];
-                    out_band = 2'd0;
-                end
-                2'd1: begin
-                    out_data = lh_mem[out_y_q][out_x_q];
-                    out_band = 2'd1;
-                end
-                2'd2: begin
-                    out_data = hl_mem[out_y_q][out_x_q];
-                    out_band = 2'd2;
-                end
-                default: begin
-                    out_data = hh_mem[out_y_q][out_x_q];
-                    out_band = 2'd3;
-                end
-            endcase
-        end
-    end
+    dwt_subband_writer #(
+        .DATA_W(OUT_W),
+        .MAX_W(MAX_W),
+        .MAX_H(MAX_H)
+    ) u_subband_writer (
+        .clk(clk),
+        .rst_n(rst_n),
+        .start(writer_start_q),
+        .low_w(low_w_q),
+        .high_w(high_w_q),
+        .low_h(low_h_q),
+        .high_h(high_h_q),
+        .rd_x(writer_x),
+        .rd_y(writer_y),
+        .ll_data(writer_ll_data),
+        .lh_data(writer_lh_data),
+        .hl_data(writer_hl_data),
+        .hh_data(writer_hh_data),
+        .out_valid(out_valid),
+        .out_ready(out_ready),
+        .out_data(out_data),
+        .out_band(out_band),
+        .done_pulse(writer_done)
+    );
 
     task automatic reset_counters();
         begin
             x_q <= '0;
             y_q <= '0;
-            out_x_q <= '0;
-            out_y_q <= '0;
-            out_band_q <= 2'd0;
         end
     endtask
 
@@ -141,6 +145,9 @@ module dwt_2d_frame #(
                 x_q <= '0;
                 if (y_q == (max_y - 1'b1)) begin
                     y_q <= '0;
+                    if (next_state == ST_OUTPUT) begin
+                        writer_start_q <= 1'b1;
+                    end
                     state_q <= next_state;
                 end else begin
                     y_q <= y_q + 1'b1;
@@ -157,6 +164,9 @@ module dwt_2d_frame #(
                 y_q <= '0;
                 if (x_q == (max_x - 1'b1)) begin
                     x_q <= '0;
+                    if (next_state == ST_OUTPUT) begin
+                        writer_start_q <= 1'b1;
+                    end
                     state_q <= next_state;
                 end else begin
                     x_q <= x_q + 1'b1;
@@ -164,14 +174,6 @@ module dwt_2d_frame #(
             end else begin
                 y_q <= y_q + 1'b1;
             end
-        end
-    endtask
-
-    task automatic advance_output_band();
-        begin
-            out_x_q <= '0;
-            out_y_q <= '0;
-            out_band_q <= out_band_q + 2'd1;
         end
     endtask
 
@@ -186,11 +188,10 @@ module dwt_2d_frame #(
             high_h_q <= '0;
             x_q <= '0;
             y_q <= '0;
-            out_x_q <= '0;
-            out_y_q <= '0;
-            out_band_q <= '0;
+            writer_start_q <= 1'b0;
             error <= 1'b0;
         end else begin
+            writer_start_q <= 1'b0;
             case (state_q)
                 ST_IDLE: begin
                     error <= 1'b0;
@@ -264,6 +265,9 @@ module dwt_2d_frame #(
                         y_q <= '0;
                         if (high_h_q == '0) begin
                             state_q <= (high_w_q == '0) ? ST_OUTPUT : ST_COL_H_SPLIT;
+                            if (high_w_q == '0) begin
+                                writer_start_q <= 1'b1;
+                            end
                         end else begin
                             state_q <= ST_COL_L_PREDICT;
                         end
@@ -295,6 +299,9 @@ module dwt_2d_frame #(
                         x_q <= '0;
                         y_q <= '0;
                         state_q <= (high_w_q == '0) ? ST_OUTPUT : ST_COL_H_SPLIT;
+                        if (high_w_q == '0) begin
+                            writer_start_q <= 1'b1;
+                        end
                     end else begin
                         advance_yx(low_h_q, low_w_q, ST_COL_H_SPLIT);
                     end
@@ -311,6 +318,7 @@ module dwt_2d_frame #(
                         y_q <= '0;
                         if (high_h_q == '0) begin
                             state_q <= ST_OUTPUT;
+                            writer_start_q <= 1'b1;
                         end else begin
                             state_q <= ST_COL_H_PREDICT;
                         end
@@ -342,58 +350,8 @@ module dwt_2d_frame #(
                 end
 
                 ST_OUTPUT: begin
-                    if (out_valid && out_ready) begin
-                        unique case (out_band_q)
-                            2'd0: begin
-                                if ((out_x_q == (low_w_q - 1'b1)) && (out_y_q == (low_h_q - 1'b1))) begin
-                                    out_x_q <= '0;
-                                    out_y_q <= '0;
-                                    out_band_q <= 2'd1;
-                                end else if (out_x_q == (low_w_q - 1'b1)) begin
-                                    out_x_q <= '0;
-                                    out_y_q <= out_y_q + 1'b1;
-                                end else begin
-                                    out_x_q <= out_x_q + 1'b1;
-                                end
-                            end
-                            2'd1: begin
-                                if ((out_x_q == (low_w_q - 1'b1)) && (out_y_q == (high_h_q - 1'b1))) begin
-                                    out_x_q <= '0;
-                                    out_y_q <= '0;
-                                    out_band_q <= 2'd2;
-                                end else if (out_x_q == (low_w_q - 1'b1)) begin
-                                    out_x_q <= '0;
-                                    out_y_q <= out_y_q + 1'b1;
-                                end else begin
-                                    out_x_q <= out_x_q + 1'b1;
-                                end
-                            end
-                            2'd2: begin
-                                if ((out_x_q == (high_w_q - 1'b1)) && (out_y_q == (low_h_q - 1'b1))) begin
-                                    out_x_q <= '0;
-                                    out_y_q <= '0;
-                                    out_band_q <= 2'd3;
-                                end else if (out_x_q == (high_w_q - 1'b1)) begin
-                                    out_x_q <= '0;
-                                    out_y_q <= out_y_q + 1'b1;
-                                end else begin
-                                    out_x_q <= out_x_q + 1'b1;
-                                end
-                            end
-                            default: begin
-                                if ((out_x_q == (high_w_q - 1'b1)) && (out_y_q == (high_h_q - 1'b1))) begin
-                                    out_x_q <= '0;
-                                    out_y_q <= '0;
-                                    out_band_q <= 2'd0;
-                                    state_q <= ST_DONE;
-                                end else if (out_x_q == (high_w_q - 1'b1)) begin
-                                    out_x_q <= '0;
-                                    out_y_q <= out_y_q + 1'b1;
-                                end else begin
-                                    out_x_q <= out_x_q + 1'b1;
-                                end
-                            end
-                        endcase
+                    if (writer_done) begin
+                        state_q <= ST_DONE;
                     end
                 end
 
