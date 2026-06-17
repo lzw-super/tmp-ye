@@ -678,7 +678,7 @@ mapped netlist 可生成
 - `NANGATE45_DB` 默认路径为 `/home/synopsys/syn/pdks/OpenROAD-flow-scripts/flow/platforms/nangate45/db/nangate.db`，也可通过环境变量覆盖。
 - `set_clock_uncertainty` 只作用于 setup。早期脚本把 0.2ns 同时作用于 hold，导致理想时钟下出现大量 hold violation；修正后 `report_constraint -all_violators` 显示无 violated constraints。
 - `check_design` 分为 compile 前和 compile 后两份报告。compile 前存在 45 个 `LINT-1` undriven-cell warning，compile 后主报告无问题列表。
-- 当前仍有若干可接受的前端提示：`dwt_2d_frame.sv` 中 signed/unsigned 转换警告、时钟高扇出提示、mapped Verilog 写出 assign/tran 提示。时钟高扇出与未做 CTS 有关，不作为本阶段阻塞项。
+- 当前仍有若干可接受的前端提示：DesignWare synthetic library 自动加入提示、时钟高扇出提示、mapped Verilog 写出 assign/tran 提示。时钟高扇出与未做 CTS 有关，不作为本阶段阻塞项。
 
 阶段 E 验证记录：
 
@@ -726,6 +726,61 @@ syn/reports/dwt_2d_frame_syn_top.mapped.sdc
 
 这些输出文件是运行产物，默认不提交。后续若需要固定某次综合结果，可以单独建立 `reports/archive/` 或以 release artifact 方式保存。
 
+### 阶段 F：RTL/DC warning 清理
+
+- [x] 建立 DC 日志 warning 检查目标。
+- [x] 复现 `VER-318` signed/unsigned warning 红灯。
+- [x] 清理 `dwt_2d_frame.sv` 中 signed concat、part-select 和 update bias 的类型转换。
+- [x] 重跑 2D VCS 功能验证。
+- [x] 重跑 DC 综合并确认 `VER-318` 消失。
+- [x] 记录剩余 DC warning 和处理结论。
+
+阶段 F 已添加/修改代码：
+
+| 文件 | 内容 |
+|---|---|
+| `rtl/dwt_2d_frame.sv` | 增加 signed `UPDATE_BIAS` 和 `sx_in()`，并用 `$signed(...)` 明确 `sx()`、`resize_to_out()` 的返回类型 |
+| `syn/dc/Makefile` | 新增 `check_no_ver318` 目标，用于在综合后检查 `syn/reports/dc.log` 中是否仍存在 `VER-318` |
+| `dwt_hardware_implementation_plan.md` | 新增阶段 F 清单和验证记录 |
+
+阶段 F 实现说明：
+
+- 红灯检查命令为 `make -C syn/dc check_no_ver318`，在旧 DC 日志上会列出 6 条 `VER-318` 并返回失败。
+- `sx()` 的符号扩展结果显式转为 signed，避免 concat 表达式被 DC 视为 unsigned 后赋给 signed 返回值。
+- `resize_to_out()` 对 signed 计算结果截位后显式 `$signed(...)`，避免 part-select 默认 unsigned。
+- 输入加载路径改为 `sx_in(in_data)`，使 `image_mem` 写入路径的符号扩展规则与输出工作位宽函数化。
+- update 阶段的 `+2` rounding bias 改为 signed localparam `UPDATE_BIAS`，避免 unsigned concat 参与 signed 加法。
+- 剩余 DC warning 为 `UISN-40`、`TIM-134`、`VO-4`、`UI-74`：分别对应 DesignWare library 自动加入、未做 CTS 下的 clk 高扇出估计、mapped Verilog 中 assign/tran 写出提示、非交互终端提示；本阶段记录但不阻塞。
+
+阶段 F 验证记录：
+
+```text
+日期：2026-06-16
+分支：dwt-golden-model
+红灯命令：
+  make -C syn/dc check_no_ver318
+红灯结果：
+  dwt_2d_frame.sv:71  unsigned to signed assignment occurs. (VER-318)
+  dwt_2d_frame.sv:75  signed to unsigned part selection occurs. (VER-318)
+  dwt_2d_frame.sv:205 unsigned to signed assignment occurs. (VER-318)
+  dwt_2d_frame.sv:247 signed to unsigned conversion occurs. (VER-318)
+  dwt_2d_frame.sv:288 signed to unsigned conversion occurs. (VER-318)
+  dwt_2d_frame.sv:335 signed to unsigned conversion occurs. (VER-318)
+
+局部功能验证：
+  make -C sim clean run_2d
+结果：
+  [PASS] tb_dwt_2d_frame checked=34 mismatches=0
+
+绿灯命令：
+  make -C syn/dc clean && make -C syn/dc synth && make -C syn/dc check_no_ver318
+结果：
+  INFO: DC synthesis completed for dwt_2d_frame_syn_top
+  check_no_ver318 未匹配到 VER-318
+  report_constraint: This design has no violated constraints.
+  report_qor: setup violating paths 0, hold violating paths 0
+```
+
 ## 9. 里程碑和验收
 
 | 里程碑 | 产物 | 验收标准 |
@@ -734,7 +789,8 @@ syn/reports/dwt_2d_frame_syn_top.mapped.sdc
 | M2 | 1D RTL + testbench | VCS 1D 回归 PASS |
 | M3 | 2D frame-based RTL | VCS 2D 回归 PASS |
 | M4 | DC 综合脚本 | `check_design/link/compile` 完成并生成报告 |
-| M5 | 实现报告 | 汇总仿真、面积、时序、问题和下一步 |
+| M5 | DC warning 清理 | `check_no_ver318` PASS，VCS/DC 回归保持 PASS |
+| M6 | 实现报告 | 汇总仿真、面积、时序、问题和下一步 |
 
 每个里程碑完成后建议记录：
 
@@ -793,6 +849,7 @@ DC 阶段：
 
 ```bash
 make -C syn/dc synth
+make -C syn/dc check_no_ver318
 ```
 
 这些命令是当前工程已实现的主要入口；若迁移环境中的 Nangate45 DB 路径不同，可在运行 DC 前先设置 `NANGATE45_DB`。

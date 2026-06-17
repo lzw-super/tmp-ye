@@ -27,6 +27,7 @@ module dwt_2d_frame #(
     localparam int X_W = $clog2(MAX_W+1);
     localparam int Y_W = $clog2(MAX_H+1);
     localparam int CALC_W = OUT_W + 3;
+    localparam logic signed [CALC_W-1:0] UPDATE_BIAS = $signed({{(CALC_W-3){1'b0}}, 3'd2});
 
     typedef enum logic [3:0] {
         ST_IDLE,
@@ -68,11 +69,15 @@ module dwt_2d_frame #(
     logic signed [OUT_W-1:0] hh_mem [0:MAX_H-1][0:MAX_W-1];
 
     function automatic logic signed [CALC_W-1:0] sx(input logic signed [OUT_W-1:0] value);
-        sx = {{(CALC_W-OUT_W){value[OUT_W-1]}}, value};
+        sx = $signed({{(CALC_W-OUT_W){value[OUT_W-1]}}, value});
+    endfunction
+
+    function automatic logic signed [OUT_W-1:0] sx_in(input logic signed [IN_W-1:0] value);
+        sx_in = $signed({{(OUT_W-IN_W){value[IN_W-1]}}, value});
     endfunction
 
     function automatic logic signed [OUT_W-1:0] resize_to_out(input logic signed [CALC_W-1:0] value);
-        resize_to_out = value[OUT_W-1:0];
+        resize_to_out = $signed(value[OUT_W-1:0]);
     endfunction
 
     assign in_ready = (state_q == ST_LOAD);
@@ -202,7 +207,7 @@ module dwt_2d_frame #(
 
                 ST_LOAD: begin
                     if (in_valid && in_ready) begin
-                        image_mem[y_q][x_q] <= {{(OUT_W-IN_W){in_data[IN_W-1]}}, in_data};
+                        image_mem[y_q][x_q] <= sx_in(in_data);
                         advance_xy(width_q, height_q, ST_ROW_SPLIT);
                     end
                 end
@@ -244,7 +249,7 @@ module dwt_2d_frame #(
                     s0 = sx(row_l_mem[y_q][x_q]);
                     d_left = (x_q == '0) ? sx(row_h_mem[y_q][0]) : sx(row_h_mem[y_q][x_q - 1'b1]);
                     d_right = (x_q < high_w_q) ? sx(row_h_mem[y_q][x_q]) : sx(row_h_mem[y_q][high_w_q - 1'b1]);
-                    row_l_mem[y_q][x_q] <= resize_to_out(s0 + ((d_left + d_right + {{(CALC_W-3){1'b0}}, 3'sd2}) >>> 2));
+                    row_l_mem[y_q][x_q] <= resize_to_out(s0 + ((d_left + d_right + UPDATE_BIAS) >>> 2));
                     advance_xy(low_w_q, height_q, ST_COL_L_SPLIT);
                 end
 
@@ -285,7 +290,7 @@ module dwt_2d_frame #(
                     s0 = sx(ll_mem[y_q][x_q]);
                     d_left = (y_q == '0) ? sx(lh_mem[0][x_q]) : sx(lh_mem[y_q - 1'b1][x_q]);
                     d_right = (y_q < high_h_q) ? sx(lh_mem[y_q][x_q]) : sx(lh_mem[high_h_q - 1'b1][x_q]);
-                    ll_mem[y_q][x_q] <= resize_to_out(s0 + ((d_left + d_right + {{(CALC_W-3){1'b0}}, 3'sd2}) >>> 2));
+                    ll_mem[y_q][x_q] <= resize_to_out(s0 + ((d_left + d_right + UPDATE_BIAS) >>> 2));
                     if ((y_q == (low_h_q - 1'b1)) && (x_q == (low_w_q - 1'b1))) begin
                         x_q <= '0;
                         y_q <= '0;
@@ -332,7 +337,7 @@ module dwt_2d_frame #(
                     s0 = sx(hl_mem[y_q][x_q]);
                     d_left = (y_q == '0) ? sx(hh_mem[0][x_q]) : sx(hh_mem[y_q - 1'b1][x_q]);
                     d_right = (y_q < high_h_q) ? sx(hh_mem[y_q][x_q]) : sx(hh_mem[high_h_q - 1'b1][x_q]);
-                    hl_mem[y_q][x_q] <= resize_to_out(s0 + ((d_left + d_right + {{(CALC_W-3){1'b0}}, 3'sd2}) >>> 2));
+                    hl_mem[y_q][x_q] <= resize_to_out(s0 + ((d_left + d_right + UPDATE_BIAS) >>> 2));
                     advance_yx(low_h_q, high_w_q, ST_OUTPUT);
                 end
 

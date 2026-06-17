@@ -2,11 +2,15 @@ DC_SHELL ?= dc_shell
 SCRIPT   ?= run_dc.tcl
 LOG      ?= ../reports/dc.log
 
-.PHONY: synth clean
+.PHONY: synth check_no_ver318 clean
 
 synth:
 	mkdir -p ../reports
 	$(DC_SHELL) -f $(SCRIPT) | tee $(LOG)
+
+check_no_ver318:
+	test -f $(LOG)
+	! grep -n "VER-318" $(LOG)
 
 clean:
 	rm -rf ../reports/*
