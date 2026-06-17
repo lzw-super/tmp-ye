@@ -30,6 +30,10 @@ module dwt_2d_97_frame #(
     localparam int COEF_FRAC = 14;
     localparam int COEF_W = 17;
     localparam int PROD_W = CALC_W + COEF_W;
+    localparam int COEF_SPLIT = 8;
+    localparam int COEF_LO_W = COEF_SPLIT + 1;
+    localparam int COEF_HI_W = COEF_W - COEF_SPLIT;
+    localparam int PART_W = CALC_W + COEF_LO_W;
 
     localparam logic signed [COEF_W-1:0] COEF_ALPHA = -17'sd25987;
     localparam logic signed [COEF_W-1:0] COEF_BETA  = -17'sd868;
@@ -45,6 +49,7 @@ module dwt_2d_97_frame #(
         ST_LOAD,
         ST_ROW_SPLIT,
         ST_MUL,
+        ST_MUL_ACC,
         ST_WRITE,
         ST_ROW_P1,
         ST_ROW_U1,
@@ -122,6 +127,8 @@ module dwt_2d_97_frame #(
 
     logic signed [OUT_W-1:0] pipe_base_q;
     logic signed [OUT_W-1:0] pipe_product_q;
+    logic signed [PART_W-1:0] pipe_product_lo_q;
+    logic signed [PART_W-1:0] pipe_product_hi_q;
     logic signed [CALC_W-1:0] pipe_value_q;
     logic signed [COEF_W-1:0] pipe_coef_q;
 
@@ -137,18 +144,19 @@ module dwt_2d_97_frame #(
         resize_to_out = $signed(value[OUT_W-1:0]);
     endfunction
 
-    function automatic logic signed [OUT_W-1:0] mul_q14(
-        input logic signed [CALC_W-1:0] value,
-        input logic signed [COEF_W-1:0] coef
+    function automatic logic signed [PROD_W-1:0] sx_part(input logic signed [PART_W-1:0] value);
+        sx_part = $signed({{(PROD_W-PART_W){value[PART_W-1]}}, value});
+    endfunction
+
+    function automatic logic signed [OUT_W-1:0] round_q14_product(
+        input logic signed [PROD_W-1:0] prod
     );
-        logic signed [PROD_W-1:0] prod;
         logic signed [PROD_W-1:0] rounded;
         logic signed [PROD_W-1:0] shifted;
         begin
-            prod = value * coef;
             rounded = prod[PROD_W-1] ? (prod + ROUND_NEG) : (prod + ROUND_POS);
             shifted = rounded >>> COEF_FRAC;
-            mul_q14 = $signed(shifted[OUT_W-1:0]);
+            round_q14_product = $signed(shifted[OUT_W-1:0]);
         end
     endfunction
 
@@ -296,6 +304,8 @@ module dwt_2d_97_frame #(
             op_q <= OP_ROW_P1;
             pipe_base_q <= '0;
             pipe_product_q <= '0;
+            pipe_product_lo_q <= '0;
+            pipe_product_hi_q <= '0;
             pipe_value_q <= '0;
             pipe_coef_q <= '0;
             x_q <= '0;
@@ -341,7 +351,21 @@ module dwt_2d_97_frame #(
                 end
 
                 ST_MUL: begin
-                    pipe_product_q <= mul_q14(pipe_value_q, pipe_coef_q);
+                    logic signed [COEF_LO_W-1:0] coef_lo;
+                    logic signed [COEF_HI_W-1:0] coef_hi;
+
+                    coef_lo = $signed({1'b0, pipe_coef_q[COEF_SPLIT-1:0]});
+                    coef_hi = $signed(pipe_coef_q[COEF_W-1:COEF_SPLIT]);
+                    pipe_product_lo_q <= pipe_value_q * coef_lo;
+                    pipe_product_hi_q <= pipe_value_q * coef_hi;
+                    state_q <= ST_MUL_ACC;
+                end
+
+                ST_MUL_ACC: begin
+                    logic signed [PROD_W-1:0] product;
+
+                    product = sx_part(pipe_product_lo_q) + (sx_part(pipe_product_hi_q) <<< COEF_SPLIT);
+                    pipe_product_q <= round_q14_product(product);
                     state_q <= ST_WRITE;
                 end
 

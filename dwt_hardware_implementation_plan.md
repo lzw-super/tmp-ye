@@ -35,6 +35,7 @@
   -> line-based row-cache DWT + VCS/DC 前端验证
   -> CDF 9/7 fixed-point 软件/vector/RTL + VCS/DC 前端验证
   -> CDF 9/7 N2 pipeline 时序优化 + DC QoR 红线检查
+  -> CDF 9/7 N3 partial-product pipeline + DC QoR 红线检查
 ```
 
 后续扩展仍然限定在前端验证范围内：
@@ -57,8 +58,10 @@
 | V8 | line-based 低缓存架构 | 与 frame-based/golden 输出一致，逐步降低 frame buffer 资源 |
 | V9 | CDF 9/7 定点版本 | Q2.14 定点模型逐点对齐，VCS/DC 前端通过 |
 | V9-N2 | CDF 9/7 时序路径优化 | 常数乘/lift 写回拆成 prepare/mul/write pipeline，DC QoR 红线 PASS |
+| V9-N3 | CDF 9/7 乘法内部 pipeline | 常数乘拆成部分乘积和 round/accumulate 两拍，5.50ns QoR 红线 PASS |
+| V9-N4 | CDF 9/7 常系数乘法优化 | 评估 CSD/NAF/MCM 等 shift-add 常数乘算法，比较面积/时序 |
 
-截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版；V9 已完成 Q2.14 CDF 9/7 fixed-point 前端闭环；V9-N2 已完成 9/7 常数乘/lift 写回路径 pipeline 化和 DC QoR 红线检查。后续可继续推进 M2 列向 line-buffer/存储端口化，或继续对 9/7 做 shift-add/更高频率约束优化。
+截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版；V9 已完成 Q2.14 CDF 9/7 fixed-point 前端闭环；V9-N2 已完成 9/7 常数乘/lift 写回路径 pipeline 化和 DC QoR 红线检查；V9-N3 已完成 9/7 乘法内部部分乘积 pipeline 和 5.50ns QoR 红线检查。后续可继续推进 M2 列向 line-buffer/存储端口化，或在 N4 中对 9/7 常系数乘法做 CSD/NAF/MCM shift-add 资源优化。
 
 仍不作为本项目前端阶段目标：
 
@@ -1518,12 +1521,83 @@ GREEN:
 - 同一组 9/7 vector 的仿真时间从 N 阶段约 40.895us 增至 N2 约 94.415us，属于以吞吐/延迟换时序余量的前端验证版本。
 - N2 只改变运算调度，不改变 fixed-point golden 对齐规则；当前 VCS 仍要求 RTL 与 golden 完全逐点一致。
 
+### 阶段 N3：CDF 9/7 乘法内部 partial-product pipeline
+
+阶段 N3 继续针对 N2 后的 9/7 critical path 做更细粒度 pipeline。N2 的最差路径已经集中到 `pipe_coef_q -> pipe_product_q`，即 `mul_q14()` 内部的 22x17 乘法、rounding 和写入 `pipe_product_q`。N3 暂不改变常数乘法算法，而是把有符号乘法拆成低/高部分乘积和乘积合并两拍，作为进入 N4 shift-add 常系数乘法优化前的时序基线。
+
+- [x] 新增 N3 QoR 红线：`critical path <= 5.50ns`。
+- [x] 用 N2 报告确认 N3 QoR 目标会失败，形成红灯。
+- [x] 将 Q2.14 17-bit signed coefficient 拆成 `coef_lo = {1'b0, coef[7:0]}` 和 `coef_hi = signed(coef[16:8])`。
+- [x] `ST_MUL` 只计算两个较小部分乘积：`pipe_value_q * coef_lo`、`pipe_value_q * coef_hi`。
+- [x] 新增 `ST_MUL_ACC`，把 `lo + (hi << 8)` 合并为完整乘积，再执行 Q2.14 rounding，写入 `pipe_product_q`。
+- [x] 保持 `ST_WRITE` 规则不变：scale 直接写乘积，lifting 写 `base + product`。
+
+阶段 N3 新增/修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `rtl/dwt_2d_97_frame.sv` | 新增 `COEF_SPLIT/COEF_LO_W/COEF_HI_W/PART_W` 参数、`ST_MUL_ACC` 状态、`pipe_product_lo_q/pipe_product_hi_q` 部分乘积寄存器、`sx_part()` 和 `round_q14_product()`；原 `ST_MUL` 从完整乘法改为部分乘积阶段。 |
+| `syn/dc/Makefile` | 新增 `QOR_97_N3_MAX_CRIT_NS ?= 5.50` 和 `check_2d_97_n3_qor` 目标。 |
+| `dwt_hardware_implementation_plan.md`、`dwt_hardware_overall_flow.md` | 补充 N3 实现记录和 N4 常系数乘法优化任务说明。 |
+
+阶段 N3 TDD/调试记录：
+
+```text
+RED:
+  make -C syn/dc check_2d_97_n3_qor
+  FAIL: critical path 6.09ns > limit 5.50ns
+
+GREEN:
+  make -C sim clean run_2d_97_vectors
+  [PASS] tb_dwt_2d_97_vectors cases=4 checked=446 mismatches=0
+
+  make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n3_qor
+  PASS: critical path=5.27ns slack=4.49ns
+```
+
+阶段 N/N2/N3 DC 对比：
+
+| 版本 | 主要调度 | critical path | setup slack | cell area | cells | sequential cells | constraint |
+|---|---|---:|---:|---:|---:|---:|---|
+| N baseline | 单周期 lift/scale 写回 | 9.19ns | 0.57ns | 24873.926003 | 12010 | 1710 | 无 violated constraints |
+| N2 pipeline | prepare/mul/write 三段 | 6.09ns | 3.68ns | 18612.285937 | 10378 | 1783 | 无 violated constraints |
+| N3 partial-product pipeline | prepare/partial-mul/acc-round/write 四段 | 5.27ns | 4.49ns | 19030.703961 | 10569 | 1845 | 无 violated constraints |
+
+说明：
+
+- N3 相比 N2 critical path 继续降低约 13.5%，但 cell area 增加约 2.25%，sequential cell count 增加 62。
+- N3 最差路径从 `pipe_product_lo_q_reg` 到 `pipe_product_q_reg`，主要是部分乘积合并、rounding 和截断逻辑，说明原始完整乘法长链已经被拆开。
+- 9/7 vector regression 仿真时间从 N2 的约 94.415us 增至 N3 的约 121.175us，属于用额外 pipeline 周期换时序余量。
+- N3 不改变 fixed-point 数值规则，也不改变当前仍使用乘法器的实现方式；它只是把乘法内部调度拆细。
+
+### 阶段 N4：CDF 9/7 常系数乘法 shift-add 优化任务
+
+阶段 N4 暂作为后续优化任务记录，不在 N3 中直接实现。N4 的目标是把当前 `value * coef` 形式的常数乘法替换为加减和移位网络，并与 N3 partial-product pipeline 对比面积、时序和寄存器数量。
+
+候选经典算法：
+
+| 算法 | 思路 | 适用性 |
+|---|---|---|
+| CSD | Canonical Signed Digit，把常数表示成 `{-1,0,+1}` 稀疏位，减少非零项数量。 | 适合单个常数乘法，能直接生成 shift-add/sub 表达式。 |
+| NAF | Non-Adjacent Form，相邻非零位不相邻，通常比普通二进制更少加法。 | 适合 signed 常数，生成逻辑简单，便于 Python 自动验证。 |
+| MCM | Multiple Constant Multiplication，为多个常数共享部分移位和中间和。 | 适合 9/7 的 `alpha/beta/gamma/delta/K/K_INV` 多常数组合，可减少重复加法。 |
+| Adder graph / RAG-n | 用图搜索寻找低 adder-depth 或低 adder-count 的常数乘网络。 | 适合在 N4 中探索面积/时序折中，但实现复杂度高于 CSD/NAF。 |
+| Booth/modified Booth | 对乘数编码减少部分积。 | 更偏通用乘法器优化；如果常数固定，优先级低于 CSD/MCM。 |
+
+N4 建议步骤：
+
+1. 在 Python 中为六个 Q2.14 常数生成 CSD/NAF 表达式，并做随机和边界值 bit-exact 验证。
+2. 为每个常数生成 shift-add/sub RTL helper，先保持 `ST_MUL/ST_MUL_ACC/ST_WRITE` pipeline 边界不变。
+3. 跑 `run_2d_97_vectors` 确认 fixed-point golden 逐点一致。
+4. 跑 `synth_2d_97`，比较 N3 与 N4 的 critical path、area、cells、sequential cells。
+5. 若单常数 CSD 面积改善有限，再尝试 MCM 共享中间项。
+
 建议验收命令：
 
 ```bash
 python3 -m unittest discover -s sw
 make -C sim clean run_2d_97_vectors
-make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n2_qor
+make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n3_qor
 ```
 
 阶段 N 通过标准：
@@ -1533,6 +1607,7 @@ make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n2_qor
 RTL 输出误差不超过 meta 中记录的阈值
 DC compile 完成并记录面积/时序
 N2 QoR 红线检查 PASS
+N3 QoR 红线检查 PASS
 ```
 
 ## 9. 里程碑和验收
@@ -1551,7 +1626,7 @@ N2 QoR 红线检查 PASS
 | M10 | IDWT | 正反变换链路 VCS PASS，IDWT DC compile PASS |
 | M11 | 多级 DWT | 2-level golden vector VCS PASS，DC compile PASS |
 | M12 | Line-based | 与 frame-based 输出一致，DC 资源趋势改善 |
-| M13 | CDF 9/7 | fixed-point 误差阈值内，VCS/DC 前端通过，N2 pipeline QoR 红线 PASS |
+| M13 | CDF 9/7 | fixed-point 误差阈值内，VCS/DC 前端通过，N2/N3 pipeline QoR 红线 PASS |
 | M14 | 实现报告 | 汇总仿真、面积、时序、问题和下一步 |
 
 每个里程碑完成后建议记录：
@@ -1586,9 +1661,9 @@ PASS/FAIL 摘要
 |---:|---|---|
 | 1 | M2：列向 line-buffer / memory wrapper | M1 已去掉完整输入帧缓存，下一步资源优化重点是 `row_l/row_h/subband` 大数组 |
 | 2 | J/M：frame memory 完整端口化 | 需要与 line-based 或 SRAM wrapper 一起定义多读口/时序边界 |
-| 3 | N3：CDF 9/7 shift-add/质量评估 | N2 已完成 timing pipeline；后续重点是常数乘 shift-add 资源优化、更高频率约束和浮点质量对比 |
+| 3 | N4：CDF 9/7 shift-add/质量评估 | N3 已完成乘法内部 partial-product pipeline；后续重点是常数乘 CSD/NAF/MCM 资源优化和浮点质量对比 |
 
-已完成的 G/H/I/J/K/L/M1/N/N2 阶段后续作为回归基线维护，不再列为下一步开发优先级。
+已完成的 G/H/I/J/K/L/M1/N/N2/N3 阶段后续作为回归基线维护，不再列为下一步开发优先级。
 
 本项目继续保持前端边界：
 
@@ -1640,6 +1715,7 @@ make -C syn/dc synth_2d_97
 make -C syn/dc synth_matrix
 make -C syn/dc check_no_ver318
 make -C syn/dc check_2d_97_n2_qor
+make -C syn/dc check_2d_97_n3_qor
 ```
 
 后续阶段目标命令：
@@ -1649,9 +1725,9 @@ make -C syn/dc check_2d_97_n2_qor
 make -C sim run_2d_line_vectors
 make -C syn/dc synth_2d_line
 
-# 阶段 N3（可选，更高频率或 shift-add 资源优化）
+# 阶段 N4（可选，常系数乘法 shift-add 资源优化）
 make -C sim run_2d_97_vectors
-make -C syn/dc synth_2d_97 check_2d_97_n2_qor
+make -C syn/dc synth_2d_97 check_2d_97_n3_qor
 ```
 
 这些后续命令在对应阶段实现前作为目标接口记录。已实现命令必须保持可运行；若迁移环境中的 Nangate45 DB 路径不同，可在运行 DC 前先设置 `NANGATE45_DB`。

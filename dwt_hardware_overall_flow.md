@@ -39,7 +39,7 @@ Python golden model
 | `rtl/idwt_2d_frame.sv` | CDF 5/3 2D 反变换，实现 `IDWT(DWT(x)) == x` 的前端闭环。 |
 | `rtl/dwt_2d_multilevel.sv` | 固定 2-level DWT wrapper，两级均复用 `dwt_2d_frame`。 |
 | `rtl/dwt_2d_line.sv` | line-based M1 版本，只缓存当前输入行，行变换后再进入列方向处理。 |
-| `rtl/dwt_2d_97_frame.sv` | Q2.14 CDF 9/7 定点正变换，N2 版本已加入常数乘 pipeline。 |
+| `rtl/dwt_2d_97_frame.sv` | Q2.14 CDF 9/7 定点正变换，N3 版本已加入乘法内部 partial-product pipeline。 |
 | `rtl/dwt_frame_mem.sv` | banked 寄存器数组存储模板，作为后续 memory wrapper/SRAM wrapper 的入口参考。 |
 
 当前综合 wrapper 文件位于 `syn/dc/`，每个 wrapper 固定一个小规模参数组合，用于确认 RTL 可综合性和基础 PPA 趋势。
@@ -496,7 +496,7 @@ ST_IDLE
 
 该版本的意义是验证行缓存化控制边界，为后续 M2 的列向 line-buffer 或 SRAM wrapper 铺路。
 
-## 11. CDF 9/7 定点 N2 版本
+## 11. CDF 9/7 定点 N3 版本
 
 `rtl/dwt_2d_97_frame.sv` 是 CDF 9/7 fixed-point 正变换版本。整体 frame-based 行列调度与 `dwt_2d_frame` 类似，但每个方向的 lifting 步骤变为：
 
@@ -548,18 +548,50 @@ ST_WRITE:
 | `pipe_coef_q` | 当前操作使用的 Q2.14 系数。 |
 | `pipe_product_q` | `mul_q14()` 的跨周期乘法结果。 |
 
-N2 优化后，`dwt_2d_97_syn_top` 在当前 DC 10ns 约束下的关键指标：
+### 11.2 N3 partial-product pipeline
+
+N3 在 N2 的基础上继续拆分 `mul_q14()` 内部路径。N2 的最差路径为 `pipe_coef_q -> pipe_product_q`，主要是完整 22x17 乘法和 rounding。N3 不改变常数乘法算法，而是把 signed coefficient 拆成低/高两段：
 
 ```text
-critical path: 6.09ns
-setup slack:   3.68ns
-cell area:     18612.285937
-cells:         10378
-seq cells:     1783
+coef_lo = {1'b0, coef[7:0]}
+coef_hi = signed(coef[16:8])
+coef    = coef_lo + (coef_hi << 8)
+```
+
+N3 运算调度：
+
+```text
+prepare state
+  -> ST_MUL:     计算 pipe_product_lo_q / pipe_product_hi_q
+  -> ST_MUL_ACC: 合并 lo + (hi << 8)，执行 Q2.14 rounding
+  -> ST_WRITE:   scale 或 lifting 写回
+```
+
+N3 优化后，`dwt_2d_97_syn_top` 在当前 DC 10ns 约束下的关键指标：
+
+```text
+critical path: 5.27ns
+setup slack:   4.49ns
+cell area:     19030.703961
+cells:         10569
+seq cells:     1845
 constraint:    no violated constraints
 ```
 
-N2 只改变运算调度，不改变 fixed-point 数值规则。VCS 仍要求 9/7 RTL 与 fixed-point golden vector 逐点完全一致。
+N3 只改变运算调度，不改变 fixed-point 数值规则。VCS 仍要求 9/7 RTL 与 fixed-point golden vector 逐点完全一致。
+
+### 11.3 N4 常系数乘法优化方向
+
+N4 暂未实现，目标是把当前常数乘法从乘法器形式优化为 shift-add/sub 网络。候选算法包括：
+
+| 算法 | 说明 |
+|---|---|
+| CSD | 用 `{-1,0,+1}` 稀疏数字表示常数，减少非零项。 |
+| NAF | non-adjacent form，避免相邻非零项，通常减少加减法数量。 |
+| MCM | multiple constant multiplication，在多个常数之间共享移位项和中间和。 |
+| Adder graph/RAG-n | 搜索低 adder-count 或低 adder-depth 的常数乘网络。 |
+
+建议 N4 先用 Python 生成并验证 `alpha/beta/gamma/delta/K/K_INV` 的 CSD/NAF 表达式，再生成 RTL helper，与 N3 的 partial-product pipeline 对比面积和时序。
 
 ## 12. VCS 功能验证入口
 
@@ -618,9 +650,10 @@ write mapped netlist/ddc/sdc
 ```bash
 make -C syn/dc check_no_ver318
 make -C syn/dc check_2d_97_n2_qor
+make -C syn/dc check_2d_97_n3_qor
 ```
 
-`check_2d_97_n2_qor` 使用 `syn/dc/check_qor.py` 解析 `report_qor`，当前默认要求 9/7 N2 critical path 不超过 `7.50ns`。
+`check_2d_97_n2_qor` 和 `check_2d_97_n3_qor` 使用 `syn/dc/check_qor.py` 解析 `report_qor`。当前默认要求 N2 critical path 不超过 `7.50ns`，N3 critical path 不超过 `5.50ns`。
 
 ## 14. 当前实现边界和后续方向
 
@@ -638,5 +671,5 @@ make -C syn/dc check_2d_97_n2_qor
 建议后续实现顺序：
 
 1. M2：继续推进列向 line-buffer 或 memory wrapper，把 `row_l/row_h/subband` 大数组逐步替换为更接近 SRAM/line buffer 的结构。
-2. N3：对 CDF 9/7 常数乘尝试 shift-add 或更细 pipeline，并用 QoR gate 记录频率/面积变化。
+2. N4：对 CDF 9/7 常数乘尝试 CSD/NAF/MCM shift-add 优化，并用 QoR gate 记录频率/面积变化。
 3. 若进入真实芯片方向，再单独建立 SRAM macro、AXI/NoC、时钟复位、DFT 和后端 signoff 文档。
