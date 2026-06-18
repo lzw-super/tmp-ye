@@ -1,7 +1,7 @@
 # DWT 小波变换硬件实现算法文档
 
 整理日期：2026-05-29  
-修订日期：2026-06-16  
+修订日期：2026-06-17
 目标：给出一个适合 FPGA/ASIC/RTL/HLS 落地的离散小波变换（Discrete Wavelet Transform，DWT）算法说明，重点覆盖算法原理、硬件友好结构、定点设计、流水线、缓存、接口和验证方法。
 
 本次修订重点：
@@ -10,6 +10,8 @@
 - 补充奇数宽高时的子带尺寸和 packed 地址偏移规则。
 - 澄清 `LH/HL` 的方向含义，避免行列定义与图像边缘方向混淆。
 - 补充 split 后 `S/D` 序列的边界处理、输出接口握手和定点 9/7 符号舍入注意事项。
+- 同步当前工程实现状态：软件 golden/vector、2D frame-based 5/3、2D frame-based 9/7 Q2.14 fixed-point、N4 串行 CSD 常系数乘法、VCS/DC 前端验证均已形成可复跑入口。
+- 补充 9/7 Q2.14 系数量化表、CSD/NAF signed digit 表、N4 QoR 数据和后续 N5/N6 优化方向。
 
 ## 1. 快速结论
 
@@ -34,12 +36,23 @@
    - 9/7 是有损图像压缩常用小波，频率特性更好。
    - 系数为小数，需要定点乘法或常数乘法优化。
    - 硬件复杂度明显高于 5/3。
+   - 当前工程已经实现 Q2.14 fixed-point 9/7 frame-based RTL，并在 N4 中把常数乘法优化为串行 CSD/NAF shift-add/sub accumulator。
 
 5. **边界处理必须在算法规格阶段固定**
    - 推荐使用 symmetric extension（对称延拓）。
    - 边界策略会影响输出结果与软件模型是否逐点一致。
    - RTL、C/Python golden model、测试向量必须使用同一套边界规则。
    - 对 5/3 lifting，还要明确边界是在原始 `x` 序列上处理，还是在拆分后的 `S/D` 序列上处理；RTL 和 golden model 必须一致。
+
+当前工程基线：
+
+| 项目 | 当前状态 |
+|---|---|
+| 软件 golden model | Python 5/3、9/7 fixed-point、vector 生成和 CSD 常数乘法等价性测试已建立。 |
+| 2D frame-based 5/3 | RTL/VCS/DC 前端流程已建立。 |
+| 2D frame-based 9/7 | Q2.14 fixed-point RTL 已实现，输出与 golden vector 逐点一致。 |
+| 9/7 常系数乘法 | N4 使用串行 CSD accumulator，避免通用乘法器。 |
+| 前端验证 | VCS 功能仿真 + Design Compiler/Nangate45 前端综合 + QoR gate。 |
 
 ## 2. DWT 基本概念
 
@@ -297,6 +310,30 @@ else:
 | 舍入方式 | round-to-nearest 或 toward-zero，需固定 |
 | 溢出策略 | 中间级优先扩大位宽，最终输出按系统要求 saturate 或截断 |
 
+当前工程的 9/7 fixed-point 基线采用 Q2.14 系数，即 `COEF_FRAC = 14`：
+
+| 常数 | 浮点近似 | Q2.14 |
+|---|---:|---:|
+| `ALPHA` | `-1.586134342` | `-25987` |
+| `BETA` | `-0.05298011854` | `-868` |
+| `GAMMA` | `0.8829110762` | `14466` |
+| `DELTA` | `0.4435068522` | `7266` |
+| `K` | `1.149604398` | `18835` |
+| `K_INV` | `1 / K` | `14252` |
+
+当前 RTL 和 Python golden model 固定采用符号相关 round-to-nearest：
+
+```text
+prod = x * coef_q14
+if prod >= 0:
+    rounded = prod + 8192
+else:
+    rounded = prod + 8191
+y = rounded >>> 14
+```
+
+该规则的要点是负数不能简单加正向半 LSB 后右移，否则会在半量化间隔附近产生偏差。RTL 中对应 `round_q14_product()`，软件中对应 `signed_round_shift()`。
+
 ### 6.3 9/7 硬件代价
 
 与 5/3 相比，9/7 需要：
@@ -308,6 +345,58 @@ else:
 - 正反变换之间更小心的缩放匹配。
 
 如果项目目标是“先把硬件跑通”，建议先完成 5/3，再扩展 9/7。
+
+当前工程的 9/7 RTL 已完成到 N4：仍采用 frame-based 行列分离流程，但常数乘法已经从通用乘法/部分乘积 pipeline 进一步优化为串行 CSD/NAF shift-add/sub accumulator。该实现优先服务 VCS + DC 前端可综合验证，不代表最终 SRAM/AXI/后端 signoff 形态。
+
+### 6.4 9/7 常系数乘法优化
+
+9/7 中 `alpha/beta/gamma/delta/K/K_INV` 都是编译期常数，不需要真正使用通用乘法器。常见优化包括：
+
+| 方法 | 说明 | 当前工程取舍 |
+|---|---|---|
+| CSD | 用 `{-1,0,+1}` 稀疏数字表示常数，减少非零项。 | 当前采用。 |
+| NAF | non-adjacent form，避免相邻非零项，通常可减少加减法数量。 | 当前 Python 工具按 NAF/CSD 生成 term。 |
+| MCM | multiple constant multiplication，在多个常数之间共享中间项。 | 后续 N6 可探索。 |
+| Adder graph/RAG-n | 搜索低 adder-count 或低 adder-depth 的常数乘网络。 | 后续可用于面积/时序折中。 |
+| Booth/modified Booth | 更偏通用乘法器部分积压缩。 | 对固定常数优先级低于 CSD/MCM。 |
+
+当前 Q2.14 常数的 signed digit 表达式如下，`x` 表示待乘输入：
+
+| 常数 | Q2.14 | CSD/NAF 表达式 |
+|---|---:|---|
+| `ALPHA` | `-25987` | `x - (x << 2) + (x << 7) + (x << 9) - (x << 11) + (x << 13) - (x << 15)` |
+| `BETA` | `-868` | `-(x << 2) + (x << 5) + (x << 7) - (x << 10)` |
+| `GAMMA` | `14466` | `(x << 1) + (x << 7) - (x << 11) + (x << 14)` |
+| `DELTA` | `7266` | `(x << 1) - (x << 5) + (x << 7) - (x << 10) + (x << 13)` |
+| `K` | `18835` | `-x + (x << 2) + (x << 4) - (x << 7) + (x << 9) + (x << 11) + (x << 14)` |
+| `K_INV` | `14252` | `-(x << 2) - (x << 4) - (x << 6) - (x << 11) + (x << 14)` |
+
+N4 最终没有采用“每个常数一套并行 CSD 组合网络”，因为该版本虽然 VCS 功能正确，但 DC 面积为 `19511.10`，高于 N3 基线。最终采用串行 CSD accumulator：
+
+```text
+prepare:
+  锁存 op_q / pipe_base_q / pipe_value_q
+
+ST_MUL:
+  pipe_product_full_q <= 0
+  mul_term_idx_q      <= 0
+
+ST_MUL_ACC:
+  term = sx(pipe_value_q) << csd_term_shift(op_q, mul_term_idx_q)
+  if csd_term_negative(op_q, mul_term_idx_q):
+      pipe_product_full_q <= pipe_product_full_q - term
+  else:
+      pipe_product_full_q <= pipe_product_full_q + term
+  if last term:
+      goto ST_MUL_ROUND
+  else:
+      mul_term_idx_q++
+
+ST_MUL_ROUND:
+  pipe_product_q <= round_q14_product(pipe_product_full_q)
+```
+
+这种结构用更多周期换更少面积，并保持 fixed-point 输出与 golden vector 逐点一致。
 
 ## 7. 一维 DWT 硬件架构
 
@@ -659,6 +748,16 @@ y = signed_round_shift(prod, COEF_FRAC)
 
 所有舍入规则都应写入参数说明，避免软件模型、RTL 和后处理结果不一致。
 
+当前工程固定：
+
+```text
+COEF_FRAC = 14
+ROUND_POS = 8192
+ROUND_NEG = 8191
+```
+
+RTL 的 `round_q14_product()` 与 Python golden model 的 `signed_round_shift()` 必须保持一致。CSD/NAF 优化只改变常数乘法的硬件实现方式，不改变乘积值和 rounding 位置；也就是说，`const_mult_shift_add(x, coef_q14)` 必须与 `x * coef_q14` bit-exact。
+
 ## 12. 控制接口建议
 
 ### 12.1 流式输入接口
@@ -939,11 +1038,20 @@ line_buffer ≈ number_of_required_lines * ceil(W/2) * WORK_W
 
 | 资源 | 数量级 |
 |---|---|
-| 常数乘法器 | 4 到 6 个 |
+| 常数乘法器 | 4 到 6 个，或用 CSD/NAF shift-add/sub 替代 |
 | 加法器/减法器 | 8 到 16 个 |
 | DSP | 取决于乘法器是否用 DSP 或移位加法 |
 | 寄存器 | 高于 5/3 |
 | SRAM/BRAM | 与 5/3 类似，但位宽更大 |
+
+当前 N4 frame-based 9/7 综合结果仅作为前端趋势参考，综合 top 为 `dwt_2d_97_syn_top`，工艺库为本机 Nangate45：
+
+| 版本 | 乘法实现 | critical path | setup slack | cell area | cells | seq cells |
+|---|---|---:|---:|---:|---:|---:|
+| N3 | partial-product pipeline | 5.27ns | 4.49ns | 19030.703961 | 10569 | 1845 |
+| N4 | serial CSD accumulator | 4.88ns | 4.88ns | 17857.909943 | 10099 | 1811 |
+
+N4 相比 N3 面积降低约 `6.16%`，但每个常系数乘需要按 signed digit term 串行累加，因此仿真/处理周期数增加。这一结果说明 CSD 优化需要结合调度方式评估：并行 CSD 不一定省面积，串行复用加法器才是当前 RTL 下更合适的面积优化点。
 
 ## 16. 验证方案
 
@@ -961,6 +1069,18 @@ line_buffer ≈ number_of_required_lines * ceil(W/2) * WORK_W
 - 是否允许中间结果 wrap、saturate 或继续扩位。
 
 RTL 输出必须逐点对比 golden model。
+
+当前工程软件验证入口：
+
+```bash
+python3 -m unittest discover -s sw
+```
+
+该命令覆盖：
+
+- CDF 5/3 软件模型和 vector 生成。
+- CDF 9/7 Q2.14 fixed-point 软件模型。
+- CSD/NAF 常系数乘法 `const_mult_shift_add(value, coef) == value * coef` 的随机和边界值 bit-exact 检查。
 
 ### 16.2 测试向量
 
@@ -998,7 +1118,7 @@ assert reconstructed == input
 
 ### 16.4 9/7 误差验证
 
-9/7 是定点近似，通常不能逐点无损。建议统计：
+9/7 是定点近似，若与浮点模型或图像质量目标比较，通常不能逐点无损。建议统计：
 
 ```text
 max_abs_error
@@ -1009,6 +1129,49 @@ SSIM
 ```
 
 并比较不同 `COEF_FRAC`、`WORK_W` 和舍入策略下的结果。
+
+当前工程的 RTL 验证并不是与浮点 9/7 逐点比较，而是与 Q2.14 fixed-point golden vector 严格逐点一致：
+
+```bash
+make -C sim clean run_2d_97_vectors
+```
+
+当前 N4 已覆盖 4 个 9/7 case：
+
+| case | 尺寸 | 目的 |
+|---|---:|---|
+| zero | `8x8` | 复位、零输入、无假输出 |
+| checker | `9x7` | 奇数宽高和高频能量 |
+| random | `8x8` | 随机压力输入 |
+| ramp | `17x15` | 大奇数尺寸和边界/地址 |
+
+最近一次 N4 验收结果为：
+
+```text
+[PASS] tb_dwt_2d_97_vectors cases=4 checked=446 mismatches=0
+$finish at simulation time 263895000 ps
+```
+
+### 16.5 DC 前端综合与 QoR gate
+
+当前工程只要求 VCS + DC 前端仿真/综合，不做 P&R/CTS/STA signoff。9/7 N4 的综合入口：
+
+```bash
+make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n4_qor
+```
+
+`check_2d_97_n4_qor` 读取 `syn/reports/dwt_2d_97_syn_top.qor.rpt`，默认门限：
+
+```text
+critical path <= 5.50ns
+cell area     <= 19030.00
+```
+
+最近一次 N4 验收结果：
+
+```text
+PASS: critical path=4.88ns slack=4.88ns cell_area=17857.91
+```
 
 ## 17. 常见错误
 
@@ -1055,6 +1218,14 @@ SSIM
 11. **把四子带强行同拍输出**
     - line-based 或奇数尺寸场景下，四个子带不一定天然同拍对齐。
     - 更稳妥的是独立子带流或带 `out_band` 的单流输出。
+
+12. **把 CSD 表达式只当代数等价而不做 bit-exact 验证**
+    - CSD/NAF shift-add/sub 必须在完整乘积宽度下等价于 `x * coef_q14`。
+    - 若先截断再移位、符号扩展不足或 rounding 位置提前，都会导致 RTL 与 fixed-point golden 不一致。
+
+13. **9/7 RTL 误差目标混淆**
+    - 当前 RTL 验收是与 Q2.14 fixed-point golden vector 逐点一致。
+    - PSNR/SSIM 是浮点质量或压缩质量评估指标，不应替代 RTL bit-exact 回归。
 
 ## 18. 推荐实现里程碑
 
@@ -1120,12 +1291,54 @@ RTL subbands == golden subbands
 
 - 增加定点常数乘法。
 - 支持有损压缩质量分析。
+- 当前工程已完成 2D frame-based 9/7 Q2.14 fixed-point RTL，并通过 VCS golden vector 和 DC/Nangate45 前端综合。
+- N4 已将常数乘法优化为串行 CSD accumulator。
 
 验收：
 
 ```text
-PSNR/误差统计达到系统指标
-资源和时序满足目标平台
+RTL fixed-point subbands == Q2.14 golden subbands
+DC QoR gate PASS
+PSNR/误差统计达到系统指标（用于后续图像质量评估）
+```
+
+当前 N4 验收命令：
+
+```bash
+python3 -m unittest discover -s sw
+make -C sim clean run_2d_97_vectors
+make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n4_qor
+```
+
+### Milestone 6：frame memory / line buffer 资源优化
+
+目标：
+
+- 将 frame-based 版本中的大寄存器数组逐步替换为更接近 SRAM/line buffer 的结构。
+- 保持 5/3、9/7 golden vector 回归一致。
+- 继续使用 VCS + DC 前端验证记录面积/时序变化。
+
+验收：
+
+```text
+VCS vector regression PASS
+DC QoR 无新增 violated constraints
+面积/寄存器数量相对 frame-based 基线下降
+```
+
+### Milestone 7：9/7 MCM/adder graph 深化优化
+
+目标：
+
+- 在 N4 串行 CSD 基线上探索 MCM、adder graph 或更细 pipeline。
+- 比较吞吐、延迟、cell area、critical path 的折中。
+
+验收：
+
+```text
+CSD/MCM 乘积与普通常数乘 bit-exact
+VCS 9/7 vector regression PASS
+DC QoR 记录并优于选定基线
 ```
 
 ## 19. 建议参数默认值
@@ -1144,6 +1357,19 @@ PSNR/误差统计达到系统指标
 | 输出方式 | 四子带独立流或带 `out_band` 的单流 |
 | 架构 | frame-based 起步，line-based 优化 |
 | 接口 | ready/valid |
+
+当前 9/7 frame-based 前端验证默认参数：
+
+| 参数 | 当前值 |
+|---|---:|
+| 小波类型 | CDF 9/7 |
+| 定点格式 | Q2.14 coefficients |
+| 输入位宽 | 16 bit |
+| 输出位宽 | 16 bit |
+| 内部计算位宽 | `OUT_W + 6` |
+| 乘法实现 | serial CSD accumulator |
+| 综合库 | Nangate45 |
+| 综合目标 | VCS + DC 前端验证 |
 
 如果目标平台是 FPGA，第一版应避免复杂 DDR 调度，可以先使用片上 BRAM 或小尺寸图像做验证，例如：
 
@@ -1165,7 +1391,12 @@ DWT 的硬件实现关键不在数学公式本身，而在数据流、缓存、�
   -> 2D frame-based 5/3 DWT
   -> 2D line-based 5/3 DWT
   -> multi-level DWT
-  -> optional 9/7 fixed-point DWT
+  -> 2D frame-based 9/7 fixed-point DWT
+  -> 9/7 CSD/NAF 常系数乘法优化
+  -> frame memory / line buffer 资源优化
+  -> MCM / adder graph / 更细 pipeline 深化优化
 ```
+
+当前工程已经推进到 `2D frame-based 9/7 fixed-point DWT + N4 serial CSD accumulator`，并完成软件 golden、VCS vector regression 和 DC/Nangate45 前端综合 QoR gate。下一阶段重点不再是证明 9/7 算法能跑通，而是降低 frame-based 寄存器数组带来的面积压力，并继续探索常系数乘法的吞吐/面积/时序折中。
 
 只要边界策略、舍入规则和子带顺序在规格阶段固定，DWT 是一个非常适合作为硬件算法项目的模块：计算规则清晰、流水线友好、结果可视化明显，也能自然扩展到图像压缩、去噪、边缘检测和 AI 前处理链路。
