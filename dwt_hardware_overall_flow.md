@@ -13,7 +13,7 @@
 
 ## 1. 当前硬件实现总览
 
-当前工程以 CDF 5/3 2D DWT 为主线，逐步扩展出 stream 顶层封装、IDWT、多级 DWT、line-based 第一版和 CDF 9/7 定点版本。
+当前工程以 CDF 5/3 2D DWT 为主线，逐步扩展出 stream 顶层封装、IDWT、多级 DWT、line-based M1 版本、N5 full line-stream 独立顶层和 CDF 9/7 定点版本。
 
 整体开发闭环如下：
 
@@ -38,8 +38,11 @@ Python golden model
 | `rtl/dwt_top.sv` | stream 协议封装，检查 `sof/eol/eof`，内部实例化 `dwt_2d_frame`。 |
 | `rtl/idwt_2d_frame.sv` | CDF 5/3 2D 反变换，实现 `IDWT(DWT(x)) == x` 的前端闭环。 |
 | `rtl/dwt_2d_multilevel.sv` | 固定 2-level DWT wrapper，两级均复用 `dwt_2d_frame`。 |
-| `rtl/dwt_2d_line.sv` | line-based M1 版本，只缓存当前输入行，行变换后再进入列方向处理。 |
-| `rtl/dwt_2d_97_frame.sv` | Q2.14 CDF 9/7 定点正变换，N3 版本已加入乘法内部 partial-product pipeline。 |
+| `rtl/dwt_2d_line.sv` | line-based M1 baseline，只缓存当前输入行，行变换后再进入列方向处理。 |
+| `rtl/dwt53_col_line_buffer.sv` | N5 单列纵向 5/3 line-buffer 单元，用少量状态保存 open low/raw high/prev high。 |
+| `rtl/dwt53_col_line_array.sv` | N5 多列纵向阵列，把 row-low/row-high 流映射为 `LL/LH` 或 `HL/HH`。 |
+| `rtl/dwt_2d_53_line_stream.sv` | N5.2b2 独立 5/3 full line-stream 顶层，当前行变换后直接喂列阵列。 |
+| `rtl/dwt_2d_97_frame.sv` | Q2.14 CDF 9/7 定点正变换，N4 版本已改为 serial CSD 常系数乘法。 |
 | `rtl/dwt_frame_mem.sv` | banked 寄存器数组存储模板，作为后续 memory wrapper/SRAM wrapper 的入口参考。 |
 
 当前综合 wrapper 文件位于 `syn/dc/`，每个 wrapper 固定一个小规模参数组合，用于确认 RTL 可综合性和基础 PPA 趋势。
@@ -475,7 +478,179 @@ dwt_2d_line:
 
 M1 当前减少的是输入帧缓存，即 `image_mem` 被替换为单行 `row_in_mem`。不过 `row_l_mem/row_h_mem` 和最终四个子带数组仍然是寄存器数组，因此它还不是完整 line-buffer 架构。
 
-状态机：
+### 10.1 N5 完整 Line-Based 流式方向
+
+N5 的目标是把 5/3 和 9/7 都从 frame-based/row-cache 结构推进到完整 line-based 流式结构。完整 line-based 不再强制硬件按 `LL -> LH -> HL -> HH` 整子带 packed 顺序输出，而是允许数据按可用时序交错输出，并用 `out_band` 标记所属子带。
+
+这个输出协议变化很关键：如果仍要求所有 `LL` 输出完再输出 `LH/HL/HH`，硬件就必须保存完整子带，line-buffer 架构的存储收益会被抵消。因此 N5.1 先更新 line-based testbench，使它按 `out_band` 分带计数比较 golden：
+
+```text
+actual stream:
+  (band, data), (band, data), ...
+
+checker:
+  band_count[band]++
+  expected_index = band_offset[band] + band_count[band]
+  compare data with packed golden[expected_index]
+```
+
+当前 N5.1 已完成：
+
+| 项 | 状态 |
+|---|---|
+| `tb_dwt_2d_line_vectors` 支持 `out_band` 交错比较 | 已完成 |
+| 当前 M1 packed 输出兼容新 checker | VCS PASS |
+| 5/3 单列 line-buffer column processor | N5.2a 已完成 |
+| 5/3 多列 line-buffer column array | N5.2b1 已完成 |
+| 5/3 full line-stream 独立顶层 | N5.2b2 已完成 |
+| 默认 line-based VCS/DC 入口切换到新顶层 | N5.2b3 已完成 |
+| 9/7 full line-buffer column processor | 待实现 |
+
+N5.1 验证结果：
+
+```text
+make -C sim clean run_2d_line_vectors
+[PASS] tb_dwt_2d_line_vectors cases=6 checked=764 mismatches=0
+
+make -C syn/dc clean synth_2d_line check_no_ver318
+critical path: 2.79ns
+cell area:     11162.157955
+seq cells:     1169
+```
+
+当前 N5.2a 已新增 `rtl/dwt53_col_line_buffer.sv`，用于把一列 row-low 或 row-high 中间结果直接做纵向 5/3 lifting。它不是最终 2D 顶层，但已经把列方向 line-based 的核心数据相关关系单独固化：
+
+```text
+input column stream y=0..H-1
+  -> even y: open_low
+  -> odd y:  raw_high
+  -> next low or frame end: predict_high
+  -> update previous low
+  -> output low/high stream with out_is_high and out_index
+```
+
+该单元内部只保存：
+
+| 寄存器/队列 | 作用 |
+|---|---|
+| `open_low_q` | 等待相邻 high 完成 update 的当前 low 样本。 |
+| `raw_high_q` | 等待下一 low 或列尾复制边界的原始 high 样本。 |
+| `prev_high_q` | 已完成 predict 的上一 high，用于 low update 左邻。 |
+| 3-entry output queue | 同一输入样本最多触发 `low/high/tail-low` 三个输出，队列负责 ready/valid 解耦。 |
+
+边界行为：
+
+- `H=1`：直接输出一个 low。
+- 偶数高度：最后一个 high 的右侧 low 使用最后一个 low 复制。
+- 奇数高度：最后一个 tail low 使用最后一个 high 复制完成 update。
+
+N5.2a 验证结果：
+
+```text
+make -C sim clean run_dwt53_col_line_buffer
+[PASS] tb_dwt53_col_line_buffer cases=6 checked=21 mismatches=0
+
+make -C syn/dc clean synth_dwt53_col_line_buffer check_no_ver318
+critical path: 2.19ns
+cell area:     1380.806024
+seq cells:     105
+constraint:    no violated constraints
+```
+
+N5.2b1 已在单列处理器之上新增 `rtl/dwt53_col_line_array.sv`，用于把多个列处理器组成一个可被 2D 顶层复用的纵向阵列。它接收已经完成行方向 lifting 的 row-low 或 row-high 数据流：
+
+```text
+row-low stream  (x, data) -> column array cfg_base_band=0 -> LL/LH stream
+row-high stream (x, data) -> column array cfg_base_band=2 -> HL/HH stream
+```
+
+阵列内部每列实例化一个 `dwt53_col_line_buffer`：
+
+```text
+in_col selects column processor
+  -> selected column consumes in_data when in_ready
+  -> each column independently produces low/high column output
+  -> array arbiter emits one stream item with out_band/out_x/out_y
+```
+
+当前 arbiter 按 `(is_high, out_y, out_x)` 的优先级选择输出，因此在同一 row-low 或 row-high 路径内，低频子带先于高频子带，并保持各子带 row-major 顺序。这一顺序不是 full line-stream 顶层的全局 packed 输出顺序要求；顶层仍允许 `LL/LH/HL/HH` 随数据可用交错出现，checker 依靠 `out_band` 做分带比较。
+
+`out_band` 由 `cfg_base_band` 和列处理器的 `out_is_high` 组合得到：
+
+| `cfg_base_band` | `out_is_high=0` | `out_is_high=1` |
+|---|---|---|
+| `0` | `LL` | `LH` |
+| `2` | `HL` | `HH` |
+
+N5.2b1 验证结果：
+
+```text
+make -C sim clean run_dwt53_col_line_array
+[PASS] tb_dwt53_col_line_array cases=2 mismatches=0
+
+make -C syn/dc clean synth_dwt53_col_line_array check_no_ver318
+critical path: 2.42ns
+cell area:     5425.868090
+seq cells:     400
+constraint:    no violated constraints
+```
+
+N5.2b2 已新增 `rtl/dwt_2d_53_line_stream.sv`，把行方向 5/3 lifting 与两个 column array 连接成独立的 2D full line-stream 顶层。该顶层保留与 `dwt_2d_line` 类似的 core 接口，但内部不再保存 `row_l_mem/row_h_mem/ll_mem/lh_mem/hl_mem/hh_mem` 全帧数组。
+
+N5.2b2 数据通路：
+
+```text
+in_data
+  -> row_in_mem[current row]
+  -> row split/predict/update
+  -> row_l_cur[x] -> low column array  -> LL/LH stream
+  -> row_h_cur[x] -> high column array -> HL/HH stream
+  -> output mux with out_band
+```
+
+N5.2b2 只缓存当前输入行和当前行的 row-low/row-high 结果：
+
+| 缓存 | 作用 |
+|---|---|
+| `row_in_mem` | 当前输入行，加载满一行后立即进入行方向 lifting。 |
+| `row_l_cur` | 当前行 row-low 临时结果，随后逐列喂入 low column array。 |
+| `row_h_cur` | 当前行 row-high 临时结果，随后逐列喂入 high column array；当 `high_w=0` 时跳过。 |
+| 两个 column array 内部状态 | 每列仅保存纵向 lifting 所需的少量 low/high 状态和输出队列。 |
+
+N5.2b2 控制状态：
+
+```text
+ST_IDLE
+  -> ST_START_ARRAYS
+  -> ST_LOAD_ROW
+  -> ST_ROW_SPLIT
+  -> ST_ROW_PREDICT
+  -> ST_ROW_UPDATE
+  -> ST_FEED_LOW
+  -> ST_FEED_HIGH
+  -> 下一行 ST_LOAD_ROW
+  -> ST_DRAIN
+  -> ST_DONE
+```
+
+由于 column array 在输入行尚未全部送完时就可能产生输出，`tb_dwt_2d_line_vectors` 已改成输入驱动和输出监控并行执行，并通过 DUT 宏参数复用同一个 golden vector checker。
+
+N5.2b2 验证结果：
+
+```text
+make -C sim clean run_2d_53_line_stream_vectors
+[PASS] tb_dwt_2d_line_vectors cases=6 checked=764 mismatches=0
+
+make -C syn/dc clean synth_2d_53_line_stream check_no_ver318
+python3 syn/dc/check_qor.py syn/reports/dwt_2d_53_line_stream_syn_top.qor.rpt
+critical path: 2.94ns
+setup slack:   6.82ns
+cell area:     9703.946114
+seq cells:     761
+constraint:    no violated constraints
+```
+
+旧 M1 `dwt_2d_line` 状态机仍保留为回归基线：
 
 ```text
 ST_IDLE
@@ -494,7 +669,20 @@ ST_IDLE
   -> ST_DONE
 ```
 
-该版本的意义是验证行缓存化控制边界，为后续 M2 的列向 line-buffer 或 SRAM wrapper 铺路。
+M1 版本的意义是验证行缓存化控制边界；N5.2b2 则进一步验证列向 line-buffer 接入和 streaming 输出。N5.2b3 已把默认 line-based VCS/DC 入口切换到新顶层，同时保留 M1 作为回归基线。
+
+N5.2b3 后的入口语义：
+
+| 命令 | 当前含义 |
+|---|---|
+| `make -C sim run_2d_line_vectors` | 默认 5/3 line-based 回归，编译 `dwt_2d_53_line_stream`。 |
+| `make -C sim run_2d_line_m1_vectors` | 旧 M1 row-cache baseline 回归，编译 `dwt_2d_line`。 |
+| `make -C sim run_2d_53_line_stream_vectors` | 显式 full line-stream 回归入口。 |
+| `make -C syn/dc synth_2d_line` | 默认 5/3 line-based 综合，调用 `synth_2d_53_line_stream`。 |
+| `make -C syn/dc synth_2d_line_m1` | 旧 M1 row-cache baseline 综合。 |
+| `make -C syn/dc synth_2d_53_line_stream` | 显式 full line-stream 综合入口。 |
+
+N5.2b3 验证结果显示，默认 `synth_2d_line` 指向的 full line-stream top 在当前 5x3 Nangate45 wrapper 上 critical path 为 2.94ns、cell area 为 9703.946114、sequential cells 为 761；M1 baseline `synth_2d_line_m1` 的 critical path 为 2.79ns、cell area 为 11162.157955、sequential cells 为 1169。这个结果说明当前 line-stream 入口在前端综合趋势上已经减少寄存器和面积，但仍只代表小规模 wrapper 的 DC 估算。
 
 ## 11. CDF 9/7 定点 N3 版本
 
@@ -662,7 +850,9 @@ VCS 入口位于 `sim/Makefile`。当前主要目标：
 | `make -C sim run_top` | `dwt_top` 正常流和错误流检查。 |
 | `make -C sim run_idwt_2d` | IDWT 正反链路 vector 回归。 |
 | `make -C sim run_2d_multilevel` | 2-level DWT vector 回归。 |
-| `make -C sim run_2d_line_vectors` | line-based M1 与 golden vector 对齐。 |
+| `make -C sim run_2d_line_vectors` | 默认 5/3 line-stream 与 golden vector 对齐。 |
+| `make -C sim run_2d_line_m1_vectors` | line-based M1 baseline 与 golden vector 对齐。 |
+| `make -C sim run_2d_53_line_stream_vectors` | N5.2b2 5/3 full line-stream 顶层与 golden vector 对齐。 |
 | `make -C sim run_2d_97_vectors` | CDF 9/7 Q2.14 fixed-point vector 回归。 |
 
 vector-driven testbench 会读取 `sw/vectors/` 中的 `meta/input/expected` 文件。输出比较原则是严格逐点一致，mismatch 会打印 band、坐标、RTL 值和 expected 值。
@@ -680,7 +870,9 @@ DC 入口位于 `syn/dc/Makefile` 和 `syn/dc/run_dc.tcl`。
 | `make -C syn/dc synth_top` | `dwt_top_syn_top` |
 | `make -C syn/dc synth_idwt_2d` | `idwt_2d_frame_syn_top` |
 | `make -C syn/dc synth_2d_multilevel` | `dwt_2d_multilevel_syn_top` |
-| `make -C syn/dc synth_2d_line` | `dwt_2d_line_syn_top` |
+| `make -C syn/dc synth_2d_line` | `dwt_2d_53_line_stream_syn_top` |
+| `make -C syn/dc synth_2d_line_m1` | `dwt_2d_line_syn_top` |
+| `make -C syn/dc synth_2d_53_line_stream` | `dwt_2d_53_line_stream_syn_top` |
 | `make -C syn/dc synth_2d_97` | `dwt_2d_97_syn_top` |
 
 通用综合流程：
@@ -721,6 +913,7 @@ make -C syn/dc check_2d_97_n4_qor
 | 阶段 | 当前状态 | 主要验收 |
 |---|---|---|
 | 软件 golden/vector | 已实现 | `python3 -m unittest discover -s sw` 覆盖 5/3、9/7、vector 生成和 CSD 常系数乘法等价性。 |
+| CDF 5/3 line-stream RTL | N5.2b3 已切为默认入口 | `make -C sim run_2d_line_vectors` 对 6 个 golden case、764 个输出点逐点一致。 |
 | CDF 9/7 frame RTL | 已实现到 N4 | `make -C sim run_2d_97_vectors` 对 4 个 golden case、446 个输出点逐点一致。 |
 | N4 常系数乘法 | 已实现 | 串行 CSD accumulator 替代乘法器，DC QoR 为 `critical path=4.88ns`、`cell area=17857.909943`。 |
 | DC 前端综合 | 已实现 | Nangate45 + `compile_ultra` 可生成 timing/area/power/qor/constraint/netlist/ddc/sdc。 |
@@ -729,13 +922,13 @@ make -C syn/dc check_2d_97_n4_qor
 
 - frame-based 版本使用寄存器数组模拟 frame memory，面积只用于前端趋势参考，不代表 SRAM 宏实现面积。
 - `dwt_frame_mem.sv` 目前是 memory wrapper 方向的接口模板，不是所有主路径都已端口化到该模块。
-- line-based M1 只去掉完整输入帧缓存，`row_l/row_h/subband` 缓存仍待继续优化。
+- line-based M1 只去掉完整输入帧缓存，`row_l/row_h/subband` 缓存仍待继续优化；N5.2b3 已把默认 Makefile 入口切到 `dwt_2d_53_line_stream`，但 RTL 文件 `dwt_2d_line.sv` 仍保留为 M1 baseline。
 - 顶层没有 AXI/DDR/DMA 系统集成。
 - DC 使用理想时钟和 Nangate45 标准单元库，只做前端综合，不做 P&R/CTS/STA signoff。
 - CDF 9/7 当前验证重点是 fixed-point golden 一致和 timing pipeline；浮点质量指标、PSNR/SSIM 和 9/7 IDWT 尚未实现。
 
 建议后续实现顺序：
 
-1. N5：继续推进列向 line-buffer 或 memory wrapper，把 `row_l/row_h/subband` 大数组逐步替换为更接近 SRAM/line buffer 的结构。
+1. N5.3：实现 9/7 full line-based column processor，并评估复用 N4 serial CSD 乘法核心的吞吐/面积折中。
 2. N6：在 N4 串行 CSD 基线上探索 MCM/adder graph，评估是否能在不显著增加周期数的前提下降低 area 或 critical path。
 3. 若进入真实芯片方向，再单独建立 SRAM macro、AXI/NoC、时钟复位、DFT 和后端 signoff 文档。

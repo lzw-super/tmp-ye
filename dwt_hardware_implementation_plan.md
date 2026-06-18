@@ -36,6 +36,7 @@
   -> CDF 9/7 fixed-point 软件/vector/RTL + VCS/DC 前端验证
   -> CDF 9/7 N2 pipeline 时序优化 + DC QoR 红线检查
   -> CDF 9/7 N3 partial-product pipeline + DC QoR 红线检查
+  -> CDF 9/7 N4 serial CSD 常系数乘法优化 + DC QoR 红线检查
 ```
 
 后续扩展仍然限定在前端验证范围内：
@@ -59,9 +60,10 @@
 | V9 | CDF 9/7 定点版本 | Q2.14 定点模型逐点对齐，VCS/DC 前端通过 |
 | V9-N2 | CDF 9/7 时序路径优化 | 常数乘/lift 写回拆成 prepare/mul/write pipeline，DC QoR 红线 PASS |
 | V9-N3 | CDF 9/7 乘法内部 pipeline | 常数乘拆成部分乘积和 round/accumulate 两拍，5.50ns QoR 红线 PASS |
-| V9-N4 | CDF 9/7 常系数乘法优化 | 评估 CSD/NAF/MCM 等 shift-add 常数乘算法，比较面积/时序 |
+| V9-N4 | CDF 9/7 常系数乘法优化 | serial CSD accumulator 替代乘法器，面积/时序 QoR 红线 PASS |
+| N5 | 5/3 与 9/7 完整 line-based 流式架构 | 允许 `out_band` 交错输出，testbench 分带重排后与 golden 一致，逐步去掉 `row_l/row_h/subband` 全帧缓存 |
 
-截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版；V9 已完成 Q2.14 CDF 9/7 fixed-point 前端闭环；V9-N2 已完成 9/7 常数乘/lift 写回路径 pipeline 化和 DC QoR 红线检查；V9-N3 已完成 9/7 乘法内部部分乘积 pipeline 和 5.50ns QoR 红线检查。后续可继续推进 M2 列向 line-buffer/存储端口化，或在 N4 中对 9/7 常系数乘法做 CSD/NAF/MCM shift-add 资源优化。
+截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版；V9 已完成 Q2.14 CDF 9/7 fixed-point 前端闭环；V9-N2 已完成 9/7 常数乘/lift 写回路径 pipeline 化和 DC QoR 红线检查；V9-N3 已完成 9/7 乘法内部部分乘积 pipeline 和 5.50ns QoR 红线检查；V9-N4 已完成 serial CSD 常系数乘法优化和面积/时序 QoR gate；N5.1 已完成 line-based checker 输出顺序解耦；N5.2a 已完成 5/3 单列纵向 line-buffer 单元；N5.2b1 已完成 5/3 多列 column array；N5.2b2 已完成独立 5/3 full line-stream 顶层 `dwt_2d_53_line_stream` 的 VCS/DC 前端验证；N5.2b3 已把默认 line-based VCS/DC 入口切换到 full line-stream，同时保留 M1 baseline 入口。下一步可推进 9/7 line-based 架构。
 
 仍不作为本项目前端阶段目标：
 
@@ -1679,6 +1681,272 @@ N3 QoR 红线检查 PASS
 N4 QoR 红线检查 PASS
 ```
 
+### 阶段 N5：5/3 与 9/7 完整 line-based 流式架构
+
+阶段 N5 的目标是把当前 5/3 M1 row-cache 版本和 9/7 frame-based N4 版本继续推进为真正的 line-based 流式架构。N5 不再要求输出严格保持 `LL -> LH -> HL -> HH` 的整子带 packed 顺序，而是允许硬件按数据可用时序交错输出，并用 `out_band` 标记所属子带。testbench 负责按 band 和 band-local index 重排后与 golden vector 比较。
+
+为什么先改变验证方式：
+
+- 如果继续强制 `LL -> LH -> HL -> HH` 输出，硬件仍必须缓存完整四个子带，line-based 的存储优势会被抵消。
+- 真实流式列向 DWT 会在低频/高频列结果可用时输出，天然可能交错 `LL/LH/HL/HH`。
+- 当前 `tb_dwt_2d_line_vectors` 直接用全局 `out_idx` 比较 packed golden 顺序，无法验证未来交错输出，因此 N5.1 先解耦 testbench 输出顺序假设。
+
+N5 分阶段任务：
+
+- [x] N5.1：line-based testbench 支持 `out_band` 交错输出，按 band-local counter 重排比较 golden。
+- [x] N5.2a：实现并验证 5/3 单列纵向 line-buffer processor，锁定 `N=1..6` 边界 flush 与低/高频交错输出。
+- [x] N5.2b1：实现并验证 5/3 column processor 阵列化 wrapper，支持 row-low/row-high 两类路径映射到 `LL/LH` 或 `HL/HH`。
+- [x] N5.2b2：新增独立 `dwt_2d_53_line_stream` 顶层，把 5/3 row lifting 接入 column array，并去掉 `row_l_mem/row_h_mem/LL/LH/HL/HH` 全帧数组。
+- [x] N5.2b3：把默认 `run_2d_line_vectors`/`synth_2d_line` 入口切换到 `dwt_2d_53_line_stream`，保留 M1 版本为回归基线。
+- [ ] N5.3：实现 9/7 full line-based column processor，复用 N4 serial CSD 乘法核心。
+- [ ] N5.4：新增/更新 VCS + DC gate，分别记录 5/3 line、9/7 line 与 frame/N4 基线的面积、寄存器和 critical path 对比。
+- [ ] N5.5：更新 `dwt_hardware_algorithm_document.md` 和 `dwt_hardware_overall_flow.md`，记录完整 line-based 数据通路、边界 flush 和输出协议。
+
+N5.1 设计细节：
+
+| 项 | 设计 |
+|---|---|
+| 输出协议 | `out_valid/out_ready/out_data/out_band` 保持不变；未来允许 `out_band` 任意合法交错。 |
+| golden 存储 | 仍读取 `*_ll_exp.hex`、`*_lh_exp.hex`、`*_hl_exp.hex`、`*_hh_exp.hex` 并按 packed buffer 保存。 |
+| 比较方式 | testbench 为每个 band 维护独立计数器，`actual(out_band, band_count[out_band])` 对比对应 band 的 golden offset。 |
+| 完成条件 | 总输出数等于 `width * height`，且每个 band 的输出数等于 meta 中的子带尺寸。 |
+| 兼容性 | 当前 M1 packed 输出也应继续 PASS，因为 packed 顺序只是交错比较规则的一种合法输出顺序。 |
+
+N5.2/N5.3 后续实现约束：
+
+- 不再用 full-frame `row_l_mem/row_h_mem/ll_mem/lh_mem/hl_mem/hh_mem` 作为主数据缓存。
+- 允许保留少量行缓冲、列状态寄存器和小 FIFO，用于 5/3/9/7 边界 flush 和 ready/valid 解耦。
+- 奇数高度必须明确定义最后一个 low row/high row 的 flush 时机。
+- 5/3 与 9/7 都必须继续与 fixed-point golden vector 逐点一致；9/7 不改变 Q2.14 和 signed rounding 规则。
+
+N5 初始验收命令：
+
+```bash
+make -C sim clean run_2d_line_vectors
+make -C syn/dc clean synth_2d_line check_no_ver318
+```
+
+N5.2a 5/3 单列 line-buffer 设计：
+
+| 项 | 设计 |
+|---|---|
+| 模块 | `rtl/dwt53_col_line_buffer.sv` |
+| 输入 | 单列按 y 方向顺序输入，`cfg_length` 指定列高度，`in_valid/in_ready` 握手。 |
+| 输出 | 单流 `out_valid/out_ready/out_data/out_is_high/out_index`；`out_is_high=0` 表示列低频，`out_is_high=1` 表示列高频。 |
+| 缓存 | 只保留 `open_low`、`raw_high`、`prev_high` 和 3-entry 输出队列，不保存整列或整帧数组。 |
+| 边界 flush | `N=1` 直接输出 low；偶数长度最后一个 high 使用最后一个 low 复制；奇数长度最后一个 low 使用上一 high 复制完成 update。 |
+| 顶层集成方向 | 对 row-low 列阵列输出 `LL/LH`，对 row-high 列阵列输出 `HL/HH`；按 x 顺序轮询即可保持每个 band 的 row-major 顺序。 |
+
+N5.2a 新增/修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `rtl/dwt53_col_line_buffer.sv` | 新增 5/3 单列纵向 line-buffer processor，实现 predict/update、奇偶长度 flush 和小输出队列。 |
+| `tb/tb_dwt53_col_line_buffer.sv` | 新增自检 testbench，覆盖长度 1 到 6、负数样本、偶/奇长度边界，并在输入输出重叠期间逐拍检查。 |
+| `sim/filelist_dwt53_col_line_buffer.f`、`sim/Makefile` | 新增 `run_dwt53_col_line_buffer` VCS 目标。 |
+| `syn/dc/dwt53_col_line_buffer_syn_top.sv`、`syn/dc/Makefile` | 新增 `synth_dwt53_col_line_buffer` DC/Nangate45 综合目标。 |
+
+N5.2a VCS 验证记录：
+
+```text
+make -C sim clean run_dwt53_col_line_buffer
+
+[PASS] tb_dwt53_col_line_buffer cases=6 checked=21 mismatches=0
+$finish at simulation time 955000 ps
+```
+
+N5.2a DC 验证记录：
+
+```text
+make -C syn/dc clean synth_dwt53_col_line_buffer check_no_ver318
+python3 syn/dc/check_qor.py syn/reports/dwt53_col_line_buffer_syn_top.qor.rpt
+
+dwt53_col_line_buffer_syn_top:
+  critical path: 2.19ns
+  setup slack:   6.57ns
+  cell area:     1380.806024
+  cells:         702
+  seq cells:     105
+  constraint:    no violated constraints
+  VER-318:       none
+```
+
+N5.2b1 5/3 多列 column array 设计：
+
+| 项 | 设计 |
+|---|---|
+| 模块 | `rtl/dwt53_col_line_array.sv` |
+| 组成 | 内部实例化 `MAX_COLS` 个 `dwt53_col_line_buffer`，每个处理一列。 |
+| 输入路由 | `in_col` 指定当前输入属于哪一列；顶层按 row-major 输入时，array 将样本送入对应列处理器。 |
+| 输出仲裁 | 在 ready 的列输出中按 `(out_is_high, out_y, out_x)` 选择，保证每个 band 内部保持 row-major 顺序。 |
+| band 映射 | `cfg_base_band=0` 时 `low/high -> LL/LH`；`cfg_base_band=2` 时 `low/high -> HL/HH`。 |
+| 集成方向 | 后续 2D 顶层对行方向产生的 row-low 和 row-high 分别使用该 array，或复用同一 array 分两遍处理。 |
+
+N5.2b1 新增/修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `rtl/dwt53_col_line_array.sv` | 新增多列 column array，封装输入列路由、列输出仲裁、band/x/y 元数据生成。 |
+| `tb/tb_dwt53_col_line_array.sv` | 新增自检 testbench，覆盖 `base_band=0` 的 `LL/LH` 路径和 `base_band=2` 的 `HL/HH` 路径。 |
+| `sim/filelist_dwt53_col_line_array.f`、`sim/Makefile` | 新增 `run_dwt53_col_line_array` VCS 目标。 |
+| `syn/dc/dwt53_col_line_array_syn_top.sv`、`syn/dc/Makefile` | 新增 `synth_dwt53_col_line_array` DC/Nangate45 综合目标。 |
+
+N5.2b1 VCS 验证记录：
+
+```text
+make -C sim clean run_dwt53_col_line_array
+
+[PASS] tb_dwt53_col_line_array cases=2 mismatches=0
+$finish at simulation time 565000 ps
+```
+
+N5.2b1 DC 验证记录：
+
+```text
+make -C syn/dc clean synth_dwt53_col_line_array check_no_ver318
+python3 syn/dc/check_qor.py syn/reports/dwt53_col_line_array_syn_top.qor.rpt
+
+dwt53_col_line_array_syn_top:
+  critical path: 2.42ns
+  setup slack:   6.34ns
+  cell area:     5425.868090
+  cells:         2889
+  seq cells:     400
+  constraint:    no violated constraints
+  VER-318:       none
+```
+
+N5.2b2 5/3 full line-stream 顶层设计：
+
+| 项 | 设计 |
+|---|---|
+| 模块 | `rtl/dwt_2d_53_line_stream.sv` |
+| 输入缓存 | 只缓存当前输入行 `row_in_mem`，不保存完整输入帧。 |
+| 行方向缓存 | 只保存当前行的 `row_l_cur/row_h_cur`，行方向 split/predict/update 完成后立即喂给列阵列。 |
+| 列方向 | 两个 `dwt53_col_line_array` 分别处理 row-low (`LL/LH`) 和 row-high (`HL/HH`)。 |
+| 输出 | `out_data/out_band` 接口保持不变；内部输出可能在输入期间产生，因此 testbench 已改为输入/输出并行监控。 |
+| 存储变化 | 新顶层不再包含 `row_l_mem/row_h_mem/ll_mem/lh_mem/hl_mem/hh_mem` 全帧数组。 |
+| 兼容策略 | 旧 `dwt_2d_line` 作为 M1 row-cache 基线保留；N5.2b3 后默认 line-based VCS/DC 入口指向新顶层。 |
+
+N5.2b2 新增/修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `rtl/dwt_2d_53_line_stream.sv` | 新增 full line-stream 5/3 2D 顶层，行方向当前行处理，列方向接入两个 column array。 |
+| `sim/filelist_2d_53_line_stream.f`、`sim/Makefile` | 新增 `run_2d_53_line_stream_vectors` VCS 目标，复用 line vector checker。 |
+| `tb/tb_dwt_2d_line_vectors.sv` | DUT 名称支持宏定义；checker 改为输入/输出并行监控，兼容真正 streaming 输出。 |
+| `syn/dc/dwt_2d_53_line_stream_syn_top.sv`、`syn/dc/Makefile` | 新增 `synth_2d_53_line_stream` DC/Nangate45 综合目标。 |
+
+N5.2b2 VCS 验证记录：
+
+```text
+make -C sim clean run_2d_53_line_stream_vectors
+
+[PASS] tb_dwt_2d_line_vectors cases=6 checked=764 mismatches=0
+$finish at simulation time 29055000 ps
+```
+
+N5.2b2 DC 验证记录：
+
+```text
+make -C syn/dc clean synth_2d_53_line_stream check_no_ver318
+python3 syn/dc/check_qor.py syn/reports/dwt_2d_53_line_stream_syn_top.qor.rpt
+
+dwt_2d_53_line_stream_syn_top:
+  critical path: 2.94ns
+  setup slack:   6.82ns
+  cell area:     9703.946114
+  cells:         5155
+  seq cells:     761
+  constraint:    no violated constraints
+  VER-318:       none
+```
+
+N5.2b3 默认入口切换：
+
+| 入口 | N5.2b3 后含义 |
+|---|---|
+| `make -C sim run_2d_line_vectors` | 默认 5/3 line-based 回归，编译 `dwt_2d_53_line_stream`。 |
+| `make -C sim run_2d_line_m1_vectors` | 旧 M1 row-cache baseline 回归，仍编译 `dwt_2d_line`。 |
+| `make -C sim run_2d_53_line_stream_vectors` | 显式 full line-stream 回归入口，保留用于和 N5.2b2 记录对齐。 |
+| `make -C syn/dc synth_2d_line` | 默认 5/3 line-based 综合，转到 `dwt_2d_53_line_stream_syn_top`。 |
+| `make -C syn/dc synth_2d_line_m1` | 旧 M1 row-cache baseline 综合，仍使用 `dwt_2d_line_syn_top`。 |
+| `make -C syn/dc synth_2d_53_line_stream` | 显式 full line-stream 综合入口。 |
+
+N5.2b3 修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `sim/Makefile` | 默认 `vcs_2d_line/run_2d_line_vectors` 使用 `+define+DWT_2D_LINE_DUT=dwt_2d_53_line_stream` 和 line-stream filelist；新增 `vcs_2d_line_m1/run_2d_line_m1_vectors`。 |
+| `syn/dc/Makefile` | 默认 `synth_2d_line` 调用 `synth_2d_53_line_stream`；新增 `synth_2d_line_m1` 保留旧 M1 综合入口。 |
+
+N5.2b3 验收命令：
+
+```text
+make -C sim clean run_2d_line_vectors
+make -C sim run_2d_line_m1_vectors
+make -C syn/dc clean synth_2d_line check_no_ver318
+python3 syn/dc/check_qor.py syn/reports/dwt_2d_53_line_stream_syn_top.qor.rpt
+make -C syn/dc synth_2d_line_m1 check_no_ver318
+```
+
+N5.2b3 验证记录：
+
+```text
+make -C sim clean run_2d_line_vectors
+[PASS] tb_dwt_2d_line_vectors cases=6 checked=764 mismatches=0
+$finish at simulation time 29055000 ps
+
+make -C sim run_2d_line_m1_vectors
+[PASS] tb_dwt_2d_line_vectors cases=6 checked=764 mismatches=0
+$finish at simulation time 39455000 ps
+
+make -C syn/dc clean synth_2d_line check_no_ver318
+python3 syn/dc/check_qor.py syn/reports/dwt_2d_53_line_stream_syn_top.qor.rpt
+PASS: critical path=2.94ns slack=6.82ns
+
+make -C syn/dc synth_2d_line_m1 check_no_ver318
+```
+
+N5.2b3 QoR 对比：
+
+| 入口 | 综合 top | critical path | setup slack | cell area | cells | seq cells | constraint |
+|---|---|---:|---:|---:|---:|---:|---|
+| 默认 `synth_2d_line` | `dwt_2d_53_line_stream_syn_top` | 2.94ns | 6.82ns | 9703.946114 | 5155 | 761 | no violated constraints |
+| M1 baseline `synth_2d_line_m1` | `dwt_2d_line_syn_top` | 2.79ns | 6.97ns | 11162.157955 | 5722 | 1169 | no violated constraints |
+
+默认入口切换后，在当前 5x3 DC wrapper 上，full line-stream 顶层相对 M1 baseline 的 cell area 约下降 `13.06%`，sequential cells 约下降 `34.90%`。该对比只代表本机 Nangate45 前端综合趋势，尚不代表真实 SRAM 宏或后端 signoff 结果。
+
+N5.1 新增/修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `tb/tb_dwt_2d_line_vectors.sv` | 新增 `band_expected_offset()`、`band_expected_size()` 和每 band 独立输出计数；checker 不再假设全局 packed 输出顺序。 |
+| `dwt_hardware_implementation_plan.md`、`dwt_hardware_overall_flow.md`、`dwt_hardware_algorithm_document.md` | 新增 N5 完整 line-based 目标、交错输出协议和当前 N5.1 进展记录。 |
+
+N5.1 VCS 验证记录：
+
+```text
+make -C sim clean run_2d_line_vectors
+
+[PASS] tb_dwt_2d_line_vectors cases=6 checked=764 mismatches=0
+$finish at simulation time 39455000 ps
+```
+
+N5.1 DC 基线验证记录：
+
+```text
+make -C syn/dc clean synth_2d_line check_no_ver318
+
+dwt_2d_line_syn_top:
+  critical path: 2.79ns
+  setup slack:   6.97ns
+  cell area:     11162.157955
+  cells:         5722
+  seq cells:     1169
+  constraint:    no violated constraints
+```
+
 ## 9. 里程碑和验收
 
 | 里程碑 | 产物 | 验收标准 |
@@ -1694,8 +1962,8 @@ N4 QoR 红线检查 PASS
 | M9 | 模块化 frame RTL | 拆分后 directed/vector regression PASS，DC 无新增严重问题 |
 | M10 | IDWT | 正反变换链路 VCS PASS，IDWT DC compile PASS |
 | M11 | 多级 DWT | 2-level golden vector VCS PASS，DC compile PASS |
-| M12 | Line-based | 与 frame-based 输出一致，DC 资源趋势改善 |
-| M13 | CDF 9/7 | fixed-point 误差阈值内，VCS/DC 前端通过，N2/N3 pipeline QoR 红线 PASS |
+| M12 | Line-based | 支持 `out_band` 交错流式输出，分带重排后与 golden 一致，DC 资源趋势改善 |
+| M13 | CDF 9/7 | fixed-point 逐点一致，VCS/DC 前端通过，N2/N3/N4 QoR 红线 PASS |
 | M14 | 实现报告 | 汇总仿真、面积、时序、问题和下一步 |
 
 每个里程碑完成后建议记录：
@@ -1728,11 +1996,11 @@ PASS/FAIL 摘要
 
 | 优先级 | 阶段 | 原因 |
 |---:|---|---|
-| 1 | M2：列向 line-buffer / memory wrapper | M1 已去掉完整输入帧缓存，下一步资源优化重点是 `row_l/row_h/subband` 大数组 |
+| 1 | N5：完整 line-based / memory wrapper | M1 已去掉完整输入帧缓存，下一步资源优化重点是 `row_l/row_h/subband` 大数组 |
 | 2 | J/M：frame memory 完整端口化 | 需要与 line-based 或 SRAM wrapper 一起定义多读口/时序边界 |
-| 3 | N4：CDF 9/7 shift-add/质量评估 | N3 已完成乘法内部 partial-product pipeline；后续重点是常数乘 CSD/NAF/MCM 资源优化和浮点质量对比 |
+| 3 | N6：CDF 9/7 MCM/质量评估 | N4 已完成 serial CSD；后续重点是 MCM/adder graph 资源优化和浮点质量对比 |
 
-已完成的 G/H/I/J/K/L/M1/N/N2/N3 阶段后续作为回归基线维护，不再列为下一步开发优先级。
+已完成的 G/H/I/J/K/L/M1/N/N2/N3/N4 阶段后续作为回归基线维护，不再列为下一步开发优先级。
 
 本项目继续保持前端边界：
 

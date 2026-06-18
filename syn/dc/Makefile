@@ -10,7 +10,7 @@ QOR_97_N3_MAX_CRIT_NS ?= 5.50
 QOR_97_N4_MAX_CRIT_NS ?= 5.50
 QOR_97_N4_MAX_CELL_AREA ?= 19030.00
 
-.PHONY: synth synth_5x3 synth_17x15 synth_top synth_idwt_2d synth_2d_multilevel synth_2d_line synth_2d_97 synth_matrix check_no_ver318 check_2d_97_n2_qor check_2d_97_n3_qor check_2d_97_n4_qor clean
+.PHONY: synth synth_5x3 synth_17x15 synth_top synth_idwt_2d synth_2d_multilevel synth_2d_line synth_2d_line_m1 synth_2d_53_line_stream synth_2d_97 synth_dwt53_col_line_buffer synth_dwt53_col_line_array synth_matrix check_no_ver318 check_2d_97_n2_qor check_2d_97_n3_qor check_2d_97_n4_qor clean
 
 synth:
 	mkdir -p ../reports
@@ -32,10 +32,22 @@ synth_2d_multilevel:
 	$(MAKE) synth TOP=dwt_2d_multilevel_syn_top SYN_TOP_FILE=dwt_2d_multilevel_syn_top.sv EXTRA_RTL=rtl/dwt_2d_multilevel.sv COMPILE_MODE=standard
 
 synth_2d_line:
+	$(MAKE) synth_2d_53_line_stream
+
+synth_2d_line_m1:
 	$(MAKE) synth TOP=dwt_2d_line_syn_top SYN_TOP_FILE=dwt_2d_line_syn_top.sv EXTRA_RTL=rtl/dwt_2d_line.sv COMPILE_MODE=ultra
+
+synth_2d_53_line_stream:
+	$(MAKE) synth TOP=dwt_2d_53_line_stream_syn_top SYN_TOP_FILE=dwt_2d_53_line_stream_syn_top.sv EXTRA_RTL="rtl/dwt53_col_line_buffer.sv rtl/dwt53_col_line_array.sv rtl/dwt_2d_53_line_stream.sv" COMPILE_MODE=ultra
 
 synth_2d_97:
 	$(MAKE) synth TOP=dwt_2d_97_syn_top SYN_TOP_FILE=dwt_2d_97_syn_top.sv EXTRA_RTL=rtl/dwt_2d_97_frame.sv COMPILE_MODE=ultra
+
+synth_dwt53_col_line_buffer:
+	$(MAKE) synth TOP=dwt53_col_line_buffer_syn_top SYN_TOP_FILE=dwt53_col_line_buffer_syn_top.sv EXTRA_RTL=rtl/dwt53_col_line_buffer.sv COMPILE_MODE=ultra
+
+synth_dwt53_col_line_array:
+	$(MAKE) synth TOP=dwt53_col_line_array_syn_top SYN_TOP_FILE=dwt53_col_line_array_syn_top.sv EXTRA_RTL="rtl/dwt53_col_line_buffer.sv rtl/dwt53_col_line_array.sv" COMPILE_MODE=ultra
 
 synth_matrix: clean
 	$(MAKE) synth_5x3
