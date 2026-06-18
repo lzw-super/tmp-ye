@@ -1,7 +1,7 @@
 # DWT 小波变换硬件实现算法文档
 
 整理日期：2026-05-29  
-修订日期：2026-06-17
+修订日期：2026-06-18
 目标：给出一个适合 FPGA/ASIC/RTL/HLS 落地的离散小波变换（Discrete Wavelet Transform，DWT）算法说明，重点覆盖算法原理、硬件友好结构、定点设计、流水线、缓存、接口和验证方法。
 
 本次修订重点：
@@ -10,8 +10,9 @@
 - 补充奇数宽高时的子带尺寸和 packed 地址偏移规则。
 - 澄清 `LH/HL` 的方向含义，避免行列定义与图像边缘方向混淆。
 - 补充 split 后 `S/D` 序列的边界处理、输出接口握手和定点 9/7 符号舍入注意事项。
-- 同步当前工程实现状态：软件 golden/vector、2D frame-based 5/3、5/3 line-stream N5.2b2、2D frame-based 9/7 Q2.14 fixed-point、N4 串行 CSD 常系数乘法、VCS/DC 前端验证均已形成可复跑入口。
-- 补充 9/7 Q2.14 系数量化表、CSD/NAF signed digit 表、N4 QoR 数据和后续 N5/N6 优化方向。
+- 同步当前工程实现状态：软件 golden/vector、2D frame-based 5/3、5/3 line-stream N5.2b2、2D frame-based 9/7 Q2.14 fixed-point、9/7 full line-stream N5.4c、N4 串行 CSD 常系数乘法、VCS/DC 前端验证均已形成可复跑入口。
+- 补充 9/7 Q2.14 系数量化表、CSD/NAF signed digit 表、N4/N5.4c QoR 数据和后续 N5/N6 优化方向。
+- 2026-06-18 归档补充：记录 N5.3/N5.4b/N5.4c 的 9/7 line-based RTL 分解方式、验证结果和当前仍未进入后端 signoff 的边界。
 
 ## 1. 快速结论
 
@@ -51,6 +52,8 @@
 | 软件 golden model | Python 5/3、9/7 fixed-point、vector 生成和 CSD 常数乘法等价性测试已建立。 |
 | 2D frame-based 5/3 | RTL/VCS/DC 前端流程已建立。 |
 | 2D line-stream 5/3 | N5.2b2 已新增独立 `dwt_2d_53_line_stream`，当前行处理后直接接入 column array。 |
+| 9/7 column processor/array | N5.3 已新增单列 `dwt97_col_line_buffer`，N5.4b 已新增多列 `dwt97_col_line_array`，复用 N4 serial CSD Q2.14 常系数乘法。 |
+| 2D line-stream 9/7 | N5.4c 已新增独立 `dwt_2d_97_line_stream`，当前行 9/7 lifting 后接入两个 9/7 column array。 |
 | 2D frame-based 9/7 | Q2.14 fixed-point RTL 已实现，输出与 golden vector 逐点一致。 |
 | 9/7 常系数乘法 | N4 使用串行 CSD accumulator，避免通用乘法器。 |
 | 前端验证 | VCS 功能仿真 + Design Compiler/Nangate45 前端综合 + QoR gate。 |
@@ -1135,6 +1138,7 @@ SSIM
 
 ```bash
 make -C sim clean run_2d_97_vectors
+make -C sim clean run_2d_97_line_stream_vectors
 ```
 
 当前 N4 已覆盖 4 个 9/7 case：
@@ -1153,12 +1157,20 @@ make -C sim clean run_2d_97_vectors
 $finish at simulation time 263895000 ps
 ```
 
+N5.4c 9/7 line-stream 顶层复用同一组 fixed-point golden vector，允许输出按 `out_band` 交错；testbench 按 band-local counter 重排后比较：
+
+```text
+[PASS] tb_dwt_2d_97_vectors cases=4 checked=446 mismatches=0
+$finish at simulation time 151415000 ps
+```
+
 ### 16.5 DC 前端综合与 QoR gate
 
 当前工程只要求 VCS + DC 前端仿真/综合，不做 P&R/CTS/STA signoff。9/7 N4 的综合入口：
 
 ```bash
 make -C syn/dc clean synth_2d_97 check_no_ver318 check_2d_97_n4_qor
+make -C syn/dc synth_2d_97_line_stream check_no_ver318 check_2d_97_line_qor
 ```
 
 `check_2d_97_n4_qor` 读取 `syn/reports/dwt_2d_97_syn_top.qor.rpt`，默认门限：
@@ -1172,6 +1184,12 @@ cell area     <= 19030.00
 
 ```text
 PASS: critical path=4.88ns slack=4.88ns cell_area=17857.91
+```
+
+最近一次 N5.4c 9/7 line-stream DC 验收结果：
+
+```text
+PASS: critical path=4.51ns slack=5.25ns cell_area=21177.59
 ```
 
 ## 17. 常见错误
@@ -1404,6 +1422,24 @@ N5.2b2 已通过 6 个 5/3 golden vector case 的 VCS 回归，`checked=764 mism
 
 这一步只切换工程默认入口，不删除旧 M1 RTL。当前 5x3 Nangate45 wrapper 的 DC 结果显示，full line-stream 默认入口为 `critical path=2.94ns`、`cell area=9703.946114`、`seq cells=761`；M1 baseline 为 `critical path=2.79ns`、`cell area=11162.157955`、`seq cells=1169`。后续可继续把 9/7 frame-based/N4 CSD 数据通路推进到 line-based 架构。
 
+当前 N5.3 已新增 9/7 单列 column processor `dwt97_col_line_buffer`。它接收一列样本，按 split 后 low/high 序列执行与 frame-based 9/7 相同的 P1/U1/P2/U2/scale：
+
+```text
+column samples
+  -> split low/high
+  -> P1/U1/P2/U2 with edge-repeat on split sequences
+  -> scale low by K, high by K_INV
+  -> out_data/out_is_high/out_index
+```
+
+该模块沿用 N4 的 CSD/NAF signed digit 表和 serial accumulator，不引入通用乘法器；Q2.14 rounding 位置和 `sw/dwt97_model.py` 保持一致。VCS directed test 覆盖长度 1 到 6 和一个混合符号长度 8 case，共 29 个输出点，结果与 Python golden 一致。DC wrapper 同样使用 `MAX_LEN=8`，Nangate45 前端综合结果为 `critical path=4.57ns`、`cell area=4618.558106`、`seq cells=374`，无 violated constraints 和 `VER-318`。该模块作为 9/7 纵向 line-based 的单列核心单元，已在 N5.4b 中被封装到多列 array。
+
+当前 N5.4b 已新增 9/7 多列 column array `dwt97_col_line_array`。它内部实例化多个 `dwt97_col_line_buffer`，通过 `in_col` 把 row-major 输入样本路由到对应列，并按 `(out_is_high, out_y, out_x)` 仲裁输出，保持每个子带内部 row-major 顺序。`cfg_base_band=0` 时列低频/高频输出映射到 `LL/LH`，`cfg_base_band=2` 时映射到 `HL/HH`。VCS directed test 覆盖 `LL/LH`、`HL/HH` 两类路径和长度 8 混合符号 case，共 46 个输出点，结果与 Python golden 一致；DC/Nangate45 前端综合结果为 `critical path=4.62ns`、`cell area=13997.718319`、`seq cells=1128`，无 violated constraints 和 `VER-318`。
+
+当前 N5.4c 已新增完整 2D 9/7 line-stream 顶层 `dwt_2d_97_line_stream`。该顶层只缓存当前输入行 `row_in_mem` 和当前行的 `row_l_cur/row_h_cur`，行方向执行 Q2.14 P1/U1/P2/U2/scale 后，将 row-low 流送入 `cfg_base_band=0` 的 9/7 column array，将 row-high 流送入 `cfg_base_band=2` 的 9/7 column array。它不再保存 9/7 frame-based 顶层中的完整 `image_mem/row_l_mem/row_h_mem/ll/lh/hl/hh` 数组；列方向仍由每个 `dwt97_col_line_buffer` 保存单列 low/high 序列和 CSD 状态。VCS vector regression 复用 4 个 9/7 golden case，共 446 个输出点，结果与 Q2.14 golden 一致；DC/Nangate45 前端综合结果为 `critical path=4.51ns`、`cell area=21177.59`，无 violated constraints 和 `VER-318`。
+
+当前 N5.4 已新增 QoR gate：`check_2d_53_line_qor` 检查 5/3 full line-stream top，`check_dwt97_col_line_qor` 检查 9/7 单列 processor，`check_dwt97_col_line_array_qor` 检查 9/7 多列 column array，`check_2d_97_line_qor` 检查 9/7 full line-stream top，`check_n5_line_qor` 聚合 5/3 line、9/7 column、9/7 column array、9/7 line 和既有 9/7 N4 frame gate。这样后续每次改动 line-based 或 9/7 CSD 路径时，都能同时守住功能和前端 QoR 红线。
+
 ### Milestone 7：9/7 MCM/adder graph 深化优化
 
 目标：
@@ -1471,10 +1507,11 @@ DWT 的硬件实现关键不在数学公式本身，而在数据流、缓存、�
   -> multi-level DWT
   -> 2D frame-based 9/7 fixed-point DWT
   -> 9/7 CSD/NAF 常系数乘法优化
-  -> frame memory / line buffer 资源优化，允许 out_band 交错输出
+  -> 5/3 与 9/7 full line-stream，允许 out_band 交错输出
+  -> frame memory / line buffer / SRAM wrapper 资源优化
   -> MCM / adder graph / 更细 pipeline 深化优化
 ```
 
-当前工程已经推进到 `2D frame-based 9/7 fixed-point DWT + N4 serial CSD accumulator`，并完成软件 golden、VCS vector regression 和 DC/Nangate45 前端综合 QoR gate。N5 已开始推进完整 line-based 流式架构：N5.1 已完成 line testbench 的 `out_band` 交错输出重排比较，N5.2a 已完成 5/3 单列纵向 line-buffer processor，N5.2b1 已完成 5/3 多列 column array，N5.2b2 已完成独立 5/3 full line-stream 顶层 `dwt_2d_53_line_stream` 的 VCS/DC 前端验证，N5.2b3 已把默认 5/3 line-based 入口切换到 full line-stream 并保留 M1 baseline。下一阶段重点是继续探索 9/7 line-based 与常系数乘法吞吐/面积/时序折中。
+当前工程已经推进到 `2D frame-based 9/7 fixed-point DWT + N4 serial CSD accumulator + N5.4c 9/7 full line-stream 顶层`，并完成软件 golden、VCS vector regression 和 DC/Nangate45 前端综合 QoR gate。N5 已完成完整 line-based 流式主线：N5.1 已完成 line testbench 的 `out_band` 交错输出重排比较，N5.2a 已完成 5/3 单列纵向 line-buffer processor，N5.2b1 已完成 5/3 多列 column array，N5.2b2 已完成独立 5/3 full line-stream 顶层 `dwt_2d_53_line_stream` 的 VCS/DC 前端验证，N5.2b3 已把默认 5/3 line-based 入口切换到 full line-stream 并保留 M1 baseline，N5.3/N5.4/N5.4b 已完成 9/7 单列 column processor、多列 column array 和 N5 QoR gate，N5.4c 已完成 9/7 full line-stream 顶层。下一阶段重点是 memory wrapper/SRAM 边界、列缓存面积优化，以及常系数乘法吞吐/面积/时序折中。
 
 只要边界策略、舍入规则和子带顺序在规格阶段固定，DWT 是一个非常适合作为硬件算法项目的模块：计算规则清晰、流水线友好、结果可视化明显，也能自然扩展到图像压缩、去噪、边缘检测和 AI 前处理链路。

@@ -37,6 +37,7 @@
   -> CDF 9/7 N2 pipeline 时序优化 + DC QoR 红线检查
   -> CDF 9/7 N3 partial-product pipeline + DC QoR 红线检查
   -> CDF 9/7 N4 serial CSD 常系数乘法优化 + DC QoR 红线检查
+  -> CDF 9/7 N5.4c full line-stream 顶层 + VCS/DC 前端验证
 ```
 
 后续扩展仍然限定在前端验证范围内：
@@ -63,7 +64,9 @@
 | V9-N4 | CDF 9/7 常系数乘法优化 | serial CSD accumulator 替代乘法器，面积/时序 QoR 红线 PASS |
 | N5 | 5/3 与 9/7 完整 line-based 流式架构 | 允许 `out_band` 交错输出，testbench 分带重排后与 golden 一致，逐步去掉 `row_l/row_h/subband` 全帧缓存 |
 
-截至 2026-06-17，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版；V9 已完成 Q2.14 CDF 9/7 fixed-point 前端闭环；V9-N2 已完成 9/7 常数乘/lift 写回路径 pipeline 化和 DC QoR 红线检查；V9-N3 已完成 9/7 乘法内部部分乘积 pipeline 和 5.50ns QoR 红线检查；V9-N4 已完成 serial CSD 常系数乘法优化和面积/时序 QoR gate；N5.1 已完成 line-based checker 输出顺序解耦；N5.2a 已完成 5/3 单列纵向 line-buffer 单元；N5.2b1 已完成 5/3 多列 column array；N5.2b2 已完成独立 5/3 full line-stream 顶层 `dwt_2d_53_line_stream` 的 VCS/DC 前端验证；N5.2b3 已把默认 line-based VCS/DC 入口切换到 full line-stream，同时保留 M1 baseline 入口。下一步可推进 9/7 line-based 架构。
+截至 2026-06-18，V2/V3/V4 已实现并完成 VCS + DC 前端验证；V5 已完成 subband writer 的可验证拆分，frame memory 完整端口化留到 line-based/memory wrapper 阶段继续；V6 已完成 IDWT 软件/RTL 前端闭环；V7 已完成固定 2-level DWT 前端验证；V8 已完成 M1 row-cache line-based 第一版；V9 已完成 Q2.14 CDF 9/7 fixed-point 前端闭环；V9-N2 已完成 9/7 常数乘/lift 写回路径 pipeline 化和 DC QoR 红线检查；V9-N3 已完成 9/7 乘法内部部分乘积 pipeline 和 5.50ns QoR 红线检查；V9-N4 已完成 serial CSD 常系数乘法优化和面积/时序 QoR gate；N5.1 已完成 line-based checker 输出顺序解耦；N5.2a 已完成 5/3 单列纵向 line-buffer 单元；N5.2b1 已完成 5/3 多列 column array；N5.2b2 已完成独立 5/3 full line-stream 顶层 `dwt_2d_53_line_stream` 的 VCS/DC 前端验证；N5.2b3 已把默认 line-based VCS/DC 入口切换到 full line-stream，同时保留 M1 baseline 入口；N5.3 已完成 9/7 单列 column processor 的 VCS/DC 前端验证；N5.4 已新增 N5 QoR gate；N5.4b 已完成 9/7 多列 column array 的 VCS/DC 前端验证；N5.4c 已完成 9/7 full line-stream 2D 顶层 `dwt_2d_97_line_stream`，并通过 VCS golden vector 与 DC/Nangate45 前端综合。下一步可继续推进 memory wrapper/SRAM 边界和 line-stream 吞吐、面积折中优化。
+
+2026-06-18 提交归档：本次提交覆盖 N5.3 至 N5.4c 的 9/7 line-based 主线，包括单列 processor、多列 column array、完整 2D line-stream 顶层、VCS 入口、DC wrapper/QoR gate，以及三份设计文档同步更新。
 
 仍不作为本项目前端阶段目标：
 
@@ -93,6 +96,9 @@
 │   ├── dwt_2d_frame.sv
 │   ├── dwt_2d_line.sv
 │   ├── dwt_2d_97_frame.sv
+│   ├── dwt_2d_97_line_stream.sv
+│   ├── dwt97_col_line_buffer.sv
+│   ├── dwt97_col_line_array.sv
 │   ├── dwt_frame_mem.sv
 │   └── dwt_subband_writer.sv
 ├── tb/
@@ -1698,9 +1704,11 @@ N5 分阶段任务：
 - [x] N5.2b1：实现并验证 5/3 column processor 阵列化 wrapper，支持 row-low/row-high 两类路径映射到 `LL/LH` 或 `HL/HH`。
 - [x] N5.2b2：新增独立 `dwt_2d_53_line_stream` 顶层，把 5/3 row lifting 接入 column array，并去掉 `row_l_mem/row_h_mem/LL/LH/HL/HH` 全帧数组。
 - [x] N5.2b3：把默认 `run_2d_line_vectors`/`synth_2d_line` 入口切换到 `dwt_2d_53_line_stream`，保留 M1 版本为回归基线。
-- [ ] N5.3：实现 9/7 full line-based column processor，复用 N4 serial CSD 乘法核心。
-- [ ] N5.4：新增/更新 VCS + DC gate，分别记录 5/3 line、9/7 line 与 frame/N4 基线的面积、寄存器和 critical path 对比。
-- [ ] N5.5：更新 `dwt_hardware_algorithm_document.md` 和 `dwt_hardware_overall_flow.md`，记录完整 line-based 数据通路、边界 flush 和输出协议。
+- [x] N5.3：实现并验证 9/7 单列 line-buffer column processor，复用 N4 serial CSD 乘法核心。
+- [x] N5.4：新增/更新 VCS + DC gate，分别记录 5/3 line、9/7 column 与 frame/N4 基线的面积、寄存器和 critical path 对比。
+- [x] N5.4b：将 9/7 单列 processor 扩展为多列 column array。
+- [x] N5.4c：接入 9/7 2D line-based 顶层，完成行方向 9/7 streaming 调度与两个 column array 的连接。
+- [x] N5.5：更新 `dwt_hardware_algorithm_document.md` 和 `dwt_hardware_overall_flow.md`，记录完整 line-based 数据通路、边界 flush 和输出协议。
 
 N5.1 设计细节：
 
@@ -1917,6 +1925,163 @@ N5.2b3 QoR 对比：
 
 默认入口切换后，在当前 5x3 DC wrapper 上，full line-stream 顶层相对 M1 baseline 的 cell area 约下降 `13.06%`，sequential cells 约下降 `34.90%`。该对比只代表本机 Nangate45 前端综合趋势，尚不代表真实 SRAM 宏或后端 signoff 结果。
 
+N5.3 9/7 单列 column processor 设计：
+
+| 项 | 设计 |
+|---|---|
+| 模块 | `rtl/dwt97_col_line_buffer.sv` |
+| 输入 | 单列按 y 方向顺序输入，`cfg_length` 指定列高度，`in_valid/in_ready` 握手。 |
+| 输出 | 单流 `out_valid/out_ready/out_data/out_is_high/out_index`；当前先按 low 序列再 high 序列输出，后续 array 可继续用 `out_is_high/out_index` 仲裁。 |
+| 算法 | 与 `sw/dwt97_model.py` 和 `dwt_2d_97_frame.sv` 一致：split 后执行 P1/U1/P2/U2/scale，边界为 split 序列端点重复。 |
+| 乘法 | 复用 N4 serial CSD/NAF term table 和 Q2.14 signed round-to-nearest，不引入通用乘法器。 |
+| 缓存边界 | 只保存单列拆分后的 low/high 序列和乘法流水寄存器；不保存完整 2D frame 或四个最终子带。 |
+| 后续集成 | N5.4b 可在该单列 processor 上封装 9/7 多列 column array，再接入 9/7 2D line-based 顶层。 |
+
+N5.3 新增代码：
+
+| 文件 | 说明 |
+|---|---|
+| `rtl/dwt97_col_line_buffer.sv` | 新增 9/7 单列 column processor，包含 P1/U1/P2/U2/scale 调度、CSD serial accumulator 和 low/high 输出阶段。 |
+| `tb/tb_dwt97_col_line_buffer.sv` | 新增自检 testbench，覆盖长度 1 到 6 以及 `mixed8`，期望值由 `sw/dwt97_model.py` 生成。 |
+| `sim/filelist_dwt97_col_line_buffer.f`、`sim/Makefile` | 新增 `run_dwt97_col_line_buffer` VCS 目标。 |
+| `syn/dc/dwt97_col_line_buffer_syn_top.sv`、`syn/dc/Makefile` | 新增 `synth_dwt97_col_line_buffer` DC/Nangate45 综合目标。 |
+
+N5.3 TDD/验证记录：
+
+```text
+RED:
+make -C sim clean run_dwt97_col_line_buffer
+Error-[SFCOR] Source file "../rtl/dwt97_col_line_buffer.sv" cannot be opened
+
+GREEN:
+make -C sim clean run_dwt97_col_line_buffer
+[PASS] tb_dwt97_col_line_buffer cases=7 checked=29 mismatches=0
+$finish at simulation time 9155000 ps
+
+make -C syn/dc synth_dwt97_col_line_buffer check_dwt97_col_line_qor
+python3 syn/dc/check_qor.py syn/reports/dwt97_col_line_buffer_syn_top.qor.rpt
+PASS: critical path=4.57ns slack=5.19ns cell_area=4618.56
+```
+
+N5.3 DC QoR：
+
+| 综合 top | critical path | setup slack | cell area | cells | seq cells | constraint |
+|---|---:|---:|---:|---:|---:|---|
+| `dwt97_col_line_buffer_syn_top` | 4.57ns | 5.19ns | 4618.558106 | 2566 | 374 | no violated constraints |
+
+说明：DC wrapper 使用 `MAX_LEN=8`，与 VCS directed test 中的最长 `mixed8` case 对齐。
+
+N5.4 QoR gate：
+
+| gate | 检查内容 | 默认门限 |
+|---|---|---|
+| `check_2d_53_line_qor` | `dwt_2d_53_line_stream_syn_top.qor.rpt` | critical path <= 4.00ns，cell area <= 10500 |
+| `check_dwt97_col_line_qor` | `dwt97_col_line_buffer_syn_top.qor.rpt` | critical path <= 5.50ns，cell area <= 5000 |
+| `check_dwt97_col_line_array_qor` | `dwt97_col_line_array_syn_top.qor.rpt` | critical path <= 5.80ns，cell area <= 15500 |
+| `check_2d_97_line_qor` | `dwt_2d_97_line_stream_syn_top.qor.rpt` | critical path <= 5.50ns，cell area <= 23000 |
+| `check_2d_97_n4_qor` | `dwt_2d_97_syn_top.qor.rpt` | critical path <= 5.50ns，cell area <= 19030 |
+| `check_n5_line_qor` | 聚合上述五个 QoR gate | 五者均需 PASS |
+
+N5.4 推荐复跑命令：
+
+```text
+make -C sim clean run_2d_line_vectors
+make -C sim run_dwt97_col_line_buffer
+make -C sim run_dwt97_col_line_array
+make -C sim run_2d_97_line_stream_vectors
+make -C syn/dc clean synth_2d_line synth_dwt97_col_line_buffer synth_dwt97_col_line_array synth_2d_97 synth_2d_97_line_stream check_no_ver318 check_n5_line_qor
+```
+
+N5.4b 9/7 多列 column array 设计：
+
+| 项 | 设计 |
+|---|---|
+| 模块 | `rtl/dwt97_col_line_array.sv` |
+| 组成 | 内部实例化 `MAX_COLS` 个 `dwt97_col_line_buffer`，每列独立执行 Q2.14 CDF 9/7 lifting。 |
+| 输入路由 | `in_col` 指定输入样本所属列，顶层按 row-major 输入时将样本送入对应列处理器。 |
+| 输出仲裁 | 与 5/3 array 保持一致，按 `(out_is_high, out_y, out_x)` 选择 ready 的列输出，保证每个 band 内 row-major 顺序。 |
+| band 映射 | `cfg_base_band=0` 时 `low/high -> LL/LH`；`cfg_base_band=2` 时 `low/high -> HL/HH`。 |
+| 当前范围 | 已完成纵向多列 array；N5.4c 已将其接入完整 2D 9/7 line 顶层。 |
+
+N5.4b 新增代码：
+
+| 文件 | 说明 |
+|---|---|
+| `rtl/dwt97_col_line_array.sv` | 新增 9/7 多列 column array，封装输入列路由、列输出仲裁、band/x/y 元数据生成。 |
+| `tb/tb_dwt97_col_line_array.sv` | 新增自检 testbench，覆盖 `LL/LH`、`HL/HH` 两类 base band，以及长度 8 的混合符号 case。 |
+| `sim/filelist_dwt97_col_line_array.f`、`sim/Makefile` | 新增 `run_dwt97_col_line_array` VCS 目标。 |
+| `syn/dc/dwt97_col_line_array_syn_top.sv`、`syn/dc/Makefile` | 新增 `synth_dwt97_col_line_array` 和 `check_dwt97_col_line_array_qor`。 |
+
+N5.4b TDD/验证记录：
+
+```text
+RED:
+make -C sim clean run_dwt97_col_line_array
+Error-[SFCOR] Source file "../rtl/dwt97_col_line_array.sv" cannot be opened
+
+GREEN:
+make -C sim clean run_dwt97_col_line_array
+[PASS] tb_dwt97_col_line_array cases=3 checked=46 mismatches=0
+$finish at simulation time 5925000 ps
+
+DC:
+make -C syn/dc synth_dwt97_col_line_array check_no_ver318 check_dwt97_col_line_array_qor
+PASS: critical path=4.62ns slack=5.14ns cell_area=13997.72
+```
+
+N5.4b DC QoR：
+
+| 综合 top | 参数 | critical path | setup slack | cell area | cells | seq cells | constraint |
+|---|---|---:|---:|---:|---:|---:|---|
+| `dwt97_col_line_array_syn_top` | `MAX_COLS=3, MAX_LEN=8` | 4.62ns | 5.14ns | 13997.718319 | 7843 | 1128 | no violated constraints |
+
+N5.4c 9/7 full line-stream 2D 顶层设计：
+
+| 项 | 设计 |
+|---|---|
+| 模块 | `rtl/dwt_2d_97_line_stream.sv` |
+| 输入缓存 | 只缓存当前输入行 `row_in_mem`，不保存完整输入 frame。 |
+| 行方向 | 当前行拆成 `row_l_cur/row_h_cur` 后执行 9/7 P1/U1/P2/U2/scale，常数乘法复用 N4 serial CSD accumulator。 |
+| 列方向 | 两个 `dwt97_col_line_array` 分别处理 row-low (`LL/LH`) 与 row-high (`HL/HH`)。 |
+| 输出 | 顶层对两路 column array 做 ready/valid mux；checker 按 `out_band` 分带重排，因此允许 `LL/LH/HL/HH` 随数据可用交错输出。 |
+| 存储变化 | 不再使用 9/7 frame 顶层中的 `image_mem/row_l_mem/row_h_mem/ll/lh/hl/hh` 全帧数组；列阵列内部仍按列保存 low/high 序列和 CSD 状态，用于完成纵向 lifting。 |
+
+N5.4c 新增/修改代码：
+
+| 文件 | 说明 |
+|---|---|
+| `rtl/dwt_2d_97_line_stream.sv` | 新增 9/7 full line-stream 2D 顶层，行方向当前行处理，列方向接入两个 9/7 column array。 |
+| `tb/tb_dwt_2d_97_vectors.sv` | 支持 `DWT_2D_97_DUT` 宏；checker 改为输入/输出并行监控并按 band-local counter 比较 golden。 |
+| `sim/filelist_2d_97_line_stream.f`、`sim/Makefile` | 新增 `run_2d_97_line_stream_vectors` VCS 目标。 |
+| `syn/dc/dwt_2d_97_line_stream_syn_top.sv`、`syn/dc/Makefile` | 新增 `synth_2d_97_line_stream` 和 `check_2d_97_line_qor`；`check_n5_line_qor` 聚合新 gate。 |
+
+N5.4c TDD/验证记录：
+
+```text
+兼容性验证：
+make -C sim clean run_2d_97_vectors
+[PASS] tb_dwt_2d_97_vectors cases=4 checked=446 mismatches=0
+
+RED:
+make -C sim clean run_2d_97_line_stream_vectors
+Error-[SFCOR] Source file "../rtl/dwt_2d_97_line_stream.sv" cannot be opened
+
+GREEN:
+make -C sim clean run_2d_97_line_stream_vectors
+[PASS] tb_dwt_2d_97_vectors cases=4 checked=446 mismatches=0
+$finish at simulation time 151415000 ps
+
+DC:
+make -C syn/dc synth_2d_97_line_stream check_no_ver318 check_2d_97_line_qor
+PASS: critical path=4.51ns slack=5.25ns cell_area=21177.59
+```
+
+N5.4c DC QoR：
+
+| 综合 top | 参数 | critical path | setup slack | cell area | constraint |
+|---|---|---:|---:|---:|---|
+| `dwt_2d_97_line_stream_syn_top` | `MAX_W=5, MAX_H=3, IN/OUT_W=16` | 4.51ns | 5.25ns | 21177.59 | no violated constraints |
+
 N5.1 新增/修改代码：
 
 | 文件 | 说明 |
@@ -1996,7 +2161,7 @@ PASS/FAIL 摘要
 
 | 优先级 | 阶段 | 原因 |
 |---:|---|---|
-| 1 | N5：完整 line-based / memory wrapper | M1 已去掉完整输入帧缓存，下一步资源优化重点是 `row_l/row_h/subband` 大数组 |
+| 1 | N5/N6：memory wrapper 与 line-stream 优化 | 5/3 与 9/7 full line-stream 顶层已完成，下一步重点是 SRAM wrapper、列缓存边界、吞吐/面积折中 |
 | 2 | J/M：frame memory 完整端口化 | 需要与 line-based 或 SRAM wrapper 一起定义多读口/时序边界 |
 | 3 | N6：CDF 9/7 MCM/质量评估 | N4 已完成 serial CSD；后续重点是 MCM/adder graph 资源优化和浮点质量对比 |
 
@@ -2036,6 +2201,7 @@ make -C sim run_idwt_2d
 make -C sim run_2d_multilevel
 make -C sim run_2d_line_vectors
 make -C sim run_2d_97_vectors
+make -C sim run_2d_97_line_stream_vectors
 ```
 
 DC 阶段：
@@ -2049,19 +2215,24 @@ make -C syn/dc synth_idwt_2d
 make -C syn/dc synth_2d_multilevel
 make -C syn/dc synth_2d_line
 make -C syn/dc synth_2d_97
+make -C syn/dc synth_2d_97_line_stream
 make -C syn/dc synth_matrix
 make -C syn/dc check_no_ver318
 make -C syn/dc check_2d_97_n2_qor
 make -C syn/dc check_2d_97_n3_qor
 make -C syn/dc check_2d_97_n4_qor
+make -C syn/dc check_2d_97_line_qor
+make -C syn/dc check_n5_line_qor
 ```
 
 后续阶段目标命令：
 
 ```bash
-# 阶段 M2
+# 阶段 N5 line-stream 回归
 make -C sim run_2d_line_vectors
+make -C sim run_2d_97_line_stream_vectors
 make -C syn/dc synth_2d_line
+make -C syn/dc synth_2d_97_line_stream check_2d_97_line_qor
 
 # 阶段 N4（常系数乘法 CSD/shift-add 资源优化）
 make -C sim run_2d_97_vectors

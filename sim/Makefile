@@ -52,6 +52,11 @@ FILELIST_2D_97 = filelist_2d_97.f
 SIMV_2D_97 = simv_2d_97
 LOG_2D_97_COMPILE = compile_2d_97.log
 LOG_2D_97_RUN = run_2d_97.log
+TOP_2D_97_LINE_STREAM = tb_dwt_2d_97_vectors
+FILELIST_2D_97_LINE_STREAM = filelist_2d_97_line_stream.f
+SIMV_2D_97_LINE_STREAM = simv_2d_97_line_stream
+LOG_2D_97_LINE_STREAM_COMPILE = compile_2d_97_line_stream.log
+LOG_2D_97_LINE_STREAM_RUN = run_2d_97_line_stream.log
 TOP_DWT53_COL_LINE = tb_dwt53_col_line_buffer
 FILELIST_DWT53_COL_LINE = filelist_dwt53_col_line_buffer.f
 SIMV_DWT53_COL_LINE = simv_dwt53_col_line_buffer
@@ -62,6 +67,16 @@ FILELIST_DWT53_COL_ARRAY = filelist_dwt53_col_line_array.f
 SIMV_DWT53_COL_ARRAY = simv_dwt53_col_line_array
 LOG_DWT53_COL_ARRAY_COMPILE = compile_dwt53_col_line_array.log
 LOG_DWT53_COL_ARRAY_RUN = run_dwt53_col_line_array.log
+TOP_DWT97_COL_LINE = tb_dwt97_col_line_buffer
+FILELIST_DWT97_COL_LINE = filelist_dwt97_col_line_buffer.f
+SIMV_DWT97_COL_LINE = simv_dwt97_col_line_buffer
+LOG_DWT97_COL_LINE_COMPILE = compile_dwt97_col_line_buffer.log
+LOG_DWT97_COL_LINE_RUN = run_dwt97_col_line_buffer.log
+TOP_DWT97_COL_ARRAY = tb_dwt97_col_line_array
+FILELIST_DWT97_COL_ARRAY = filelist_dwt97_col_line_array.f
+SIMV_DWT97_COL_ARRAY = simv_dwt97_col_line_array
+LOG_DWT97_COL_ARRAY_COMPILE = compile_dwt97_col_line_array.log
+LOG_DWT97_COL_ARRAY_RUN = run_dwt97_col_line_array.log
 VECTOR_CASE ?= ../sw/vectors/case_002_random_8x8
 VECTOR_CASE_LIST ?= vector_cases.txt
 MULTILEVEL_VECTOR_CASE_LIST ?= multilevel_vector_cases.txt
@@ -75,7 +90,7 @@ VCS_COMPILE_OPTS = \
 	-debug_acc+all \
 	-kdb
 
-.PHONY: all vcs_1d run_1d vcs_2d run_2d vcs_2d_vectors run_2d_vectors vcs_top run_top vcs_idwt_2d run_idwt_2d vcs_2d_multilevel run_2d_multilevel vcs_2d_line run_2d_line_vectors vcs_2d_line_m1 run_2d_line_m1_vectors vcs_2d_53_line_stream run_2d_53_line_stream_vectors vcs_2d_97 run_2d_97_vectors vcs_dwt53_col_line_buffer run_dwt53_col_line_buffer vcs_dwt53_col_line_array run_dwt53_col_line_array regression regression_vectors list clean
+.PHONY: all vcs_1d run_1d vcs_2d run_2d vcs_2d_vectors run_2d_vectors vcs_top run_top vcs_idwt_2d run_idwt_2d vcs_2d_multilevel run_2d_multilevel vcs_2d_line run_2d_line_vectors vcs_2d_line_m1 run_2d_line_m1_vectors vcs_2d_53_line_stream run_2d_53_line_stream_vectors vcs_2d_97 run_2d_97_vectors vcs_2d_97_line_stream run_2d_97_line_stream_vectors vcs_dwt53_col_line_buffer run_dwt53_col_line_buffer vcs_dwt53_col_line_array run_dwt53_col_line_array vcs_dwt97_col_line_buffer run_dwt97_col_line_buffer vcs_dwt97_col_line_array run_dwt97_col_line_array regression regression_vectors list clean
 
 all: regression
 
@@ -154,6 +169,12 @@ vcs_2d_97: pthread_yield_shim.o
 run_2d_97_vectors: vcs_2d_97
 	./$(SIMV_2D_97) +CASE_LIST=$(VECTOR_97_CASE_LIST) -l $(LOG_2D_97_RUN)
 
+vcs_2d_97_line_stream: pthread_yield_shim.o
+	$(VCS) $(VCS_COMPILE_OPTS) +define+DWT_2D_97_DUT=dwt_2d_97_line_stream -l $(LOG_2D_97_LINE_STREAM_COMPILE) -top $(TOP_2D_97_LINE_STREAM) -f $(FILELIST_2D_97_LINE_STREAM) pthread_yield_shim.o -o $(SIMV_2D_97_LINE_STREAM)
+
+run_2d_97_line_stream_vectors: vcs_2d_97_line_stream
+	./$(SIMV_2D_97_LINE_STREAM) +CASE_LIST=$(VECTOR_97_CASE_LIST) -l $(LOG_2D_97_LINE_STREAM_RUN)
+
 vcs_dwt53_col_line_buffer: pthread_yield_shim.o
 	$(VCS) $(VCS_COMPILE_OPTS) -l $(LOG_DWT53_COL_LINE_COMPILE) -top $(TOP_DWT53_COL_LINE) -f $(FILELIST_DWT53_COL_LINE) pthread_yield_shim.o -o $(SIMV_DWT53_COL_LINE)
 
@@ -166,5 +187,17 @@ vcs_dwt53_col_line_array: pthread_yield_shim.o
 run_dwt53_col_line_array: vcs_dwt53_col_line_array
 	./$(SIMV_DWT53_COL_ARRAY) -l $(LOG_DWT53_COL_ARRAY_RUN)
 
+vcs_dwt97_col_line_buffer: pthread_yield_shim.o
+	$(VCS) $(VCS_COMPILE_OPTS) -l $(LOG_DWT97_COL_LINE_COMPILE) -top $(TOP_DWT97_COL_LINE) -f $(FILELIST_DWT97_COL_LINE) pthread_yield_shim.o -o $(SIMV_DWT97_COL_LINE)
+
+run_dwt97_col_line_buffer: vcs_dwt97_col_line_buffer
+	./$(SIMV_DWT97_COL_LINE) -l $(LOG_DWT97_COL_LINE_RUN)
+
+vcs_dwt97_col_line_array: pthread_yield_shim.o
+	$(VCS) $(VCS_COMPILE_OPTS) -l $(LOG_DWT97_COL_ARRAY_COMPILE) -top $(TOP_DWT97_COL_ARRAY) -f $(FILELIST_DWT97_COL_ARRAY) pthread_yield_shim.o -o $(SIMV_DWT97_COL_ARRAY)
+
+run_dwt97_col_line_array: vcs_dwt97_col_line_array
+	./$(SIMV_DWT97_COL_ARRAY) -l $(LOG_DWT97_COL_ARRAY_RUN)
+
 clean:
-	rm -rf csrc simv simv.daidir simv_1d simv_1d.daidir simv_2d simv_2d.daidir simv_2d_vectors simv_2d_vectors.daidir simv_top simv_top.daidir simv_idwt_2d simv_idwt_2d.daidir simv_2d_multilevel simv_2d_multilevel.daidir simv_2d_line simv_2d_line.daidir simv_2d_line_m1 simv_2d_line_m1.daidir simv_2d_53_line_stream simv_2d_53_line_stream.daidir simv_2d_97 simv_2d_97.daidir simv_dwt53_col_line_buffer simv_dwt53_col_line_buffer.daidir simv_dwt53_col_line_array simv_dwt53_col_line_array.daidir ucli.key *.log *.vpd *.fsdb *.key DVEfiles verdiLog novas.* *.o
+	rm -rf csrc simv simv.daidir simv_1d simv_1d.daidir simv_2d simv_2d.daidir simv_2d_vectors simv_2d_vectors.daidir simv_top simv_top.daidir simv_idwt_2d simv_idwt_2d.daidir simv_2d_multilevel simv_2d_multilevel.daidir simv_2d_line simv_2d_line.daidir simv_2d_line_m1 simv_2d_line_m1.daidir simv_2d_53_line_stream simv_2d_53_line_stream.daidir simv_2d_97 simv_2d_97.daidir simv_2d_97_line_stream simv_2d_97_line_stream.daidir simv_dwt53_col_line_buffer simv_dwt53_col_line_buffer.daidir simv_dwt53_col_line_array simv_dwt53_col_line_array.daidir simv_dwt97_col_line_buffer simv_dwt97_col_line_buffer.daidir simv_dwt97_col_line_array simv_dwt97_col_line_array.daidir ucli.key *.log *.vpd *.fsdb *.key DVEfiles verdiLog novas.* *.o

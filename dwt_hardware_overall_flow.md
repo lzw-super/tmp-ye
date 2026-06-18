@@ -13,7 +13,9 @@
 
 ## 1. 当前硬件实现总览
 
-当前工程以 CDF 5/3 2D DWT 为主线，逐步扩展出 stream 顶层封装、IDWT、多级 DWT、line-based M1 版本、N5 full line-stream 独立顶层和 CDF 9/7 定点版本。
+当前工程以 CDF 5/3 2D DWT 为主线，逐步扩展出 stream 顶层封装、IDWT、多级 DWT、line-based M1 版本、5/3 与 9/7 full line-stream 独立顶层和 CDF 9/7 定点版本。
+
+2026-06-18 归档状态：N5 line-based 主线已覆盖 5/3 和 9/7 两类变换；9/7 路径包含 `dwt97_col_line_buffer`、`dwt97_col_line_array` 和 `dwt_2d_97_line_stream`，并具备对应 VCS/DC 前端验证入口。
 
 整体开发闭环如下：
 
@@ -42,6 +44,9 @@ Python golden model
 | `rtl/dwt53_col_line_buffer.sv` | N5 单列纵向 5/3 line-buffer 单元，用少量状态保存 open low/raw high/prev high。 |
 | `rtl/dwt53_col_line_array.sv` | N5 多列纵向阵列，把 row-low/row-high 流映射为 `LL/LH` 或 `HL/HH`。 |
 | `rtl/dwt_2d_53_line_stream.sv` | N5.2b2 独立 5/3 full line-stream 顶层，当前行变换后直接喂列阵列。 |
+| `rtl/dwt97_col_line_buffer.sv` | N5.3 单列纵向 9/7 column processor，复用 Q2.14 serial CSD 常系数乘法。 |
+| `rtl/dwt97_col_line_array.sv` | N5.4b 多列纵向 9/7 column array，把 row-low/row-high 流映射为 `LL/LH` 或 `HL/HH`。 |
+| `rtl/dwt_2d_97_line_stream.sv` | N5.4c 独立 9/7 full line-stream 顶层，当前行 9/7 lifting 后直接喂两个 9/7 column array。 |
 | `rtl/dwt_2d_97_frame.sv` | Q2.14 CDF 9/7 定点正变换，N4 版本已改为 serial CSD 常系数乘法。 |
 | `rtl/dwt_frame_mem.sv` | banked 寄存器数组存储模板，作为后续 memory wrapper/SRAM wrapper 的入口参考。 |
 
@@ -504,7 +509,10 @@ checker:
 | 5/3 多列 line-buffer column array | N5.2b1 已完成 |
 | 5/3 full line-stream 独立顶层 | N5.2b2 已完成 |
 | 默认 line-based VCS/DC 入口切换到新顶层 | N5.2b3 已完成 |
-| 9/7 full line-buffer column processor | 待实现 |
+| 9/7 单列 line-buffer column processor | N5.3 已完成 |
+| N5 QoR gate | N5.4 已完成 |
+| 9/7 多列 column array | N5.4b 已完成 |
+| 9/7 2D full line-stream 顶层 | N5.4c 已完成 |
 
 N5.1 验证结果：
 
@@ -684,6 +692,133 @@ N5.2b3 后的入口语义：
 
 N5.2b3 验证结果显示，默认 `synth_2d_line` 指向的 full line-stream top 在当前 5x3 Nangate45 wrapper 上 critical path 为 2.94ns、cell area 为 9703.946114、sequential cells 为 761；M1 baseline `synth_2d_line_m1` 的 critical path 为 2.79ns、cell area 为 11162.157955、sequential cells 为 1169。这个结果说明当前 line-stream 入口在前端综合趋势上已经减少寄存器和面积，但仍只代表小规模 wrapper 的 DC 估算。
 
+N5.3 新增 `rtl/dwt97_col_line_buffer.sv`，用于验证 9/7 line-based 架构中最核心的纵向一维处理块。它接收单列样本，按偶/奇 row 拆成 low/high 序列，然后执行与 frame-based 9/7 完全一致的 fixed-point lifting：
+
+```text
+input column y=0..H-1
+  -> split low/high
+  -> P1: high += alpha * (low[i] + edge(low, i+1))
+  -> U1: low  += beta  * (edge(high, i-1) + high[i])
+  -> P2: high += gamma * (low[i] + edge(low, i+1))
+  -> U2: low  += delta * (edge(high, i-1) + high[i])
+  -> scale low by K, high by K_INV
+  -> out_data/out_is_high/out_index
+```
+
+该模块复用 N4 的 CSD/NAF signed digit 表和 serial accumulator，乘法结果仍在完整 product 宽度下 round-to-nearest 后写回 `OUT_W`，因此与 `sw/dwt97_model.py` 的 Q2.14 golden 规则一致。当前实现只保存单列拆分后的 low/high 序列和乘法流水状态，不保存完整 2D frame 或四个最终子带；N5.4b 已在其上封装多列阵列，N5.4c 已把该阵列接入完整 2D 9/7 line 顶层。
+
+N5.3 验证结果：
+
+```text
+make -C sim clean run_dwt97_col_line_buffer
+[PASS] tb_dwt97_col_line_buffer cases=7 checked=29 mismatches=0
+
+make -C syn/dc synth_dwt97_col_line_buffer check_dwt97_col_line_qor
+python3 syn/dc/check_qor.py syn/reports/dwt97_col_line_buffer_syn_top.qor.rpt
+critical path: 4.57ns
+setup slack:   5.19ns
+cell area:     4618.558106
+cells:         2566
+seq cells:     374
+constraint:    no violated constraints
+```
+
+上述 DC wrapper 使用 `MAX_LEN=8`，与 VCS directed test 中最长的 `mixed8` case 对齐。
+
+N5.4b 在单列处理器之上新增 `rtl/dwt97_col_line_array.sv`。该模块的接口和仲裁策略与 5/3 column array 对齐，便于后续 9/7 2D line 顶层复用：
+
+```text
+row-low stream  (x, data) -> dwt97_col_line_array cfg_base_band=0 -> LL/LH stream
+row-high stream (x, data) -> dwt97_col_line_array cfg_base_band=2 -> HL/HH stream
+```
+
+阵列内部每列实例化一个 `dwt97_col_line_buffer`：
+
+```text
+in_col selects 9/7 column processor
+  -> selected column consumes in_data while loading
+  -> each column independently runs P1/U1/P2/U2/scale
+  -> arbiter emits out_data/out_band/out_x/out_y
+```
+
+输出仲裁按 `(out_is_high, out_y, out_x)` 选择 ready 的列输出，因此在一个 row-low 或 row-high 路径内保持 band-local row-major 顺序。`out_band` 映射与 5/3 array 一致：
+
+| `cfg_base_band` | `out_is_high=0` | `out_is_high=1` |
+|---|---|---|
+| `0` | `LL` | `LH` |
+| `2` | `HL` | `HH` |
+
+N5.4b 验证结果：
+
+```text
+make -C sim clean run_dwt97_col_line_array
+[PASS] tb_dwt97_col_line_array cases=3 checked=46 mismatches=0
+
+make -C syn/dc synth_dwt97_col_line_array check_no_ver318 check_dwt97_col_line_array_qor
+critical path: 4.62ns
+setup slack:   5.14ns
+cell area:     13997.718319
+cells:         7843
+seq cells:     1128
+constraint:    no violated constraints
+```
+
+N5.4c 已新增 `rtl/dwt_2d_97_line_stream.sv`，把 9/7 行方向 streaming 调度与两个 9/7 column array 连接成完整 2D line-stream 顶层。其核心思想与 5/3 full line-stream 顶层一致，但行方向 lifting 使用 Q2.14 P1/U1/P2/U2/scale 和 N4 serial CSD 常系数乘法：
+
+```text
+in_data
+  -> row_in_mem[current row]
+  -> row split
+  -> row P1/U1/P2/U2/scale with serial CSD accumulator
+  -> row_l_cur[x] -> 9/7 low column array  -> LL/LH stream
+  -> row_h_cur[x] -> 9/7 high column array -> HL/HH stream
+  -> output mux with out_band
+```
+
+N5.4c 只保存当前输入行和当前行的 row-low/row-high 结果；不再保存 `dwt_2d_97_frame` 中的完整 `image_mem/row_l_mem/row_h_mem/ll/lh/hl/hh` 数组。列方向仍由每个 `dwt97_col_line_buffer` 保存单列 low/high 序列并执行纵向 9/7 lifting，这属于列缓存状态，不是整帧或最终子带缓存。
+
+N5.4c 控制状态：
+
+```text
+ST_IDLE
+  -> ST_START_ARRAYS
+  -> ST_LOAD_ROW
+  -> ST_ROW_SPLIT
+  -> ST_ROW_P1 / ST_ROW_U1 / ST_ROW_P2 / ST_ROW_U2
+  -> ST_ROW_SCALE_L / ST_ROW_SCALE_H
+  -> ST_MUL / ST_MUL_ACC / ST_MUL_ROUND / ST_WRITE
+  -> ST_FEED_LOW
+  -> ST_FEED_HIGH
+  -> 下一行 ST_LOAD_ROW
+  -> ST_DRAIN
+  -> ST_DONE
+```
+
+`tb_dwt_2d_97_vectors` 已支持 `DWT_2D_97_DUT` 宏和 band-local 输出重排，因此同一份 9/7 golden vector 可以同时验证 frame-based 9/7 与 line-stream 9/7。
+
+N5.4c 验证结果：
+
+```text
+make -C sim clean run_2d_97_line_stream_vectors
+[PASS] tb_dwt_2d_97_vectors cases=4 checked=446 mismatches=0
+
+make -C syn/dc synth_2d_97_line_stream check_no_ver318 check_2d_97_line_qor
+critical path: 4.51ns
+setup slack:   5.25ns
+cell area:     21177.59
+constraint:    no violated constraints
+```
+
+N5.4 新增 QoR gate：
+
+| gate | 报告 | 门限 |
+|---|---|---|
+| `make -C syn/dc check_2d_53_line_qor` | `dwt_2d_53_line_stream_syn_top.qor.rpt` | critical path <= 4.00ns，cell area <= 10500 |
+| `make -C syn/dc check_dwt97_col_line_qor` | `dwt97_col_line_buffer_syn_top.qor.rpt` | critical path <= 5.50ns，cell area <= 5000 |
+| `make -C syn/dc check_dwt97_col_line_array_qor` | `dwt97_col_line_array_syn_top.qor.rpt` | critical path <= 5.80ns，cell area <= 15500 |
+| `make -C syn/dc check_2d_97_line_qor` | `dwt_2d_97_line_stream_syn_top.qor.rpt` | critical path <= 5.50ns，cell area <= 23000 |
+| `make -C syn/dc check_n5_line_qor` | 聚合 5/3 line、9/7 column、9/7 column array、9/7 line 和既有 9/7 N4 frame gate | 五者均需 PASS |
+
 ## 11. CDF 9/7 定点 N3 版本
 
 `rtl/dwt_2d_97_frame.sv` 是 CDF 9/7 fixed-point 正变换版本。整体 frame-based 行列调度与 `dwt_2d_frame` 类似，但每个方向的 lifting 步骤变为：
@@ -853,7 +988,10 @@ VCS 入口位于 `sim/Makefile`。当前主要目标：
 | `make -C sim run_2d_line_vectors` | 默认 5/3 line-stream 与 golden vector 对齐。 |
 | `make -C sim run_2d_line_m1_vectors` | line-based M1 baseline 与 golden vector 对齐。 |
 | `make -C sim run_2d_53_line_stream_vectors` | N5.2b2 5/3 full line-stream 顶层与 golden vector 对齐。 |
+| `make -C sim run_dwt97_col_line_buffer` | N5.3 9/7 单列 column processor directed 回归。 |
+| `make -C sim run_dwt97_col_line_array` | N5.4b 9/7 多列 column array directed 回归。 |
 | `make -C sim run_2d_97_vectors` | CDF 9/7 Q2.14 fixed-point vector 回归。 |
+| `make -C sim run_2d_97_line_stream_vectors` | N5.4c 9/7 full line-stream 顶层与 golden vector 对齐。 |
 
 vector-driven testbench 会读取 `sw/vectors/` 中的 `meta/input/expected` 文件。输出比较原则是严格逐点一致，mismatch 会打印 band、坐标、RTL 值和 expected 值。
 
@@ -873,7 +1011,10 @@ DC 入口位于 `syn/dc/Makefile` 和 `syn/dc/run_dc.tcl`。
 | `make -C syn/dc synth_2d_line` | `dwt_2d_53_line_stream_syn_top` |
 | `make -C syn/dc synth_2d_line_m1` | `dwt_2d_line_syn_top` |
 | `make -C syn/dc synth_2d_53_line_stream` | `dwt_2d_53_line_stream_syn_top` |
+| `make -C syn/dc synth_dwt97_col_line_buffer` | `dwt97_col_line_buffer_syn_top` |
+| `make -C syn/dc synth_dwt97_col_line_array` | `dwt97_col_line_array_syn_top` |
 | `make -C syn/dc synth_2d_97` | `dwt_2d_97_syn_top` |
+| `make -C syn/dc synth_2d_97_line_stream` | `dwt_2d_97_line_stream_syn_top` |
 
 通用综合流程：
 
@@ -900,9 +1041,13 @@ make -C syn/dc check_no_ver318
 make -C syn/dc check_2d_97_n2_qor
 make -C syn/dc check_2d_97_n3_qor
 make -C syn/dc check_2d_97_n4_qor
+make -C syn/dc check_dwt97_col_line_qor
+make -C syn/dc check_dwt97_col_line_array_qor
+make -C syn/dc check_2d_97_line_qor
+make -C syn/dc check_n5_line_qor
 ```
 
-`check_2d_97_n2_qor`、`check_2d_97_n3_qor` 和 `check_2d_97_n4_qor` 使用 `syn/dc/check_qor.py` 解析 `report_qor`。当前默认要求 N2 critical path 不超过 `7.50ns`，N3/N4 critical path 不超过 `5.50ns`；N4 额外要求 cell area 不超过 `19030.00`。
+`check_2d_97_n2_qor`、`check_2d_97_n3_qor`、`check_2d_97_n4_qor` 和 `check_2d_97_line_qor` 使用 `syn/dc/check_qor.py` 解析 `report_qor`。当前默认要求 N2 critical path 不超过 `7.50ns`，N3/N4 critical path 不超过 `5.50ns`；N4 额外要求 cell area 不超过 `19030.00`，9/7 line-stream top 额外要求 cell area 不超过 `23000.00`。
 
 ## 14. 当前实现边界和后续方向
 
@@ -914,7 +1059,9 @@ make -C syn/dc check_2d_97_n4_qor
 |---|---|---|
 | 软件 golden/vector | 已实现 | `python3 -m unittest discover -s sw` 覆盖 5/3、9/7、vector 生成和 CSD 常系数乘法等价性。 |
 | CDF 5/3 line-stream RTL | N5.2b3 已切为默认入口 | `make -C sim run_2d_line_vectors` 对 6 个 golden case、764 个输出点逐点一致。 |
+| CDF 9/7 column RTL | N5.4b 已实现单列处理器和多列 array | `make -C sim run_dwt97_col_line_buffer` 对 7 个 directed case、29 个输出点逐点一致；`make -C sim run_dwt97_col_line_array` 对 3 个 array case、46 个输出点逐点一致。 |
 | CDF 9/7 frame RTL | 已实现到 N4 | `make -C sim run_2d_97_vectors` 对 4 个 golden case、446 个输出点逐点一致。 |
+| CDF 9/7 line-stream RTL | N5.4c 已实现 | `make -C sim run_2d_97_line_stream_vectors` 对 4 个 golden case、446 个输出点逐点一致；DC QoR 为 `critical path=4.51ns`、`cell area=21177.59`。 |
 | N4 常系数乘法 | 已实现 | 串行 CSD accumulator 替代乘法器，DC QoR 为 `critical path=4.88ns`、`cell area=17857.909943`。 |
 | DC 前端综合 | 已实现 | Nangate45 + `compile_ultra` 可生成 timing/area/power/qor/constraint/netlist/ddc/sdc。 |
 
@@ -925,10 +1072,10 @@ make -C syn/dc check_2d_97_n4_qor
 - line-based M1 只去掉完整输入帧缓存，`row_l/row_h/subband` 缓存仍待继续优化；N5.2b3 已把默认 Makefile 入口切到 `dwt_2d_53_line_stream`，但 RTL 文件 `dwt_2d_line.sv` 仍保留为 M1 baseline。
 - 顶层没有 AXI/DDR/DMA 系统集成。
 - DC 使用理想时钟和 Nangate45 标准单元库，只做前端综合，不做 P&R/CTS/STA signoff。
-- CDF 9/7 当前验证重点是 fixed-point golden 一致和 timing pipeline；浮点质量指标、PSNR/SSIM 和 9/7 IDWT 尚未实现。
+- CDF 9/7 当前已完成 frame-based N4、单列 column processor、多列 column array 和 2D line-stream 顶层；浮点质量指标、PSNR/SSIM 和 9/7 IDWT 尚未实现。
 
 建议后续实现顺序：
 
-1. N5.3：实现 9/7 full line-based column processor，并评估复用 N4 serial CSD 乘法核心的吞吐/面积折中。
+1. N5/N6：在现有 5/3 与 9/7 line-stream 顶层上继续定义 memory wrapper/SRAM 边界，减少寄存器数组和列缓存面积。
 2. N6：在 N4 串行 CSD 基线上探索 MCM/adder graph，评估是否能在不显著增加周期数的前提下降低 area 或 critical path。
 3. 若进入真实芯片方向，再单独建立 SRAM macro、AXI/NoC、时钟复位、DFT 和后端 signoff 文档。

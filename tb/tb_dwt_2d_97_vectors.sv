@@ -2,6 +2,10 @@
 
 import dwt_file_io_utils::*;
 
+`ifndef DWT_2D_97_DUT
+`define DWT_2D_97_DUT dwt_2d_97_frame
+`endif
+
 module tb_dwt_2d_97_vectors;
     localparam int DATA_W = 16;
     localparam int MAX_W  = 17;
@@ -29,7 +33,7 @@ module tb_dwt_2d_97_vectors;
     int total_mismatches;
     int mismatch_prints;
 
-    dwt_2d_97_frame #(
+    `DWT_2D_97_DUT #(
         .IN_W(DATA_W),
         .OUT_W(DATA_W),
         .MAX_W(MAX_W),
@@ -62,6 +66,31 @@ module tb_dwt_2d_97_vectors;
         begin
             bits = raw[DATA_W-1:0];
             hex_to_signed = $signed(bits);
+        end
+    endfunction
+
+    function automatic int band_expected_offset(input dwt_meta_t meta, input int band);
+        begin
+            case (band)
+                2'd0: band_expected_offset = 0;
+                2'd1: band_expected_offset = meta.ll_width * meta.ll_height;
+                2'd2: band_expected_offset = (meta.ll_width * meta.ll_height) +
+                                               (meta.lh_width * meta.lh_height);
+                default: band_expected_offset = (meta.ll_width * meta.ll_height) +
+                                                (meta.lh_width * meta.lh_height) +
+                                                (meta.hl_width * meta.hl_height);
+            endcase
+        end
+    endfunction
+
+    function automatic int band_expected_size(input dwt_meta_t meta, input int band);
+        begin
+            case (band)
+                2'd0: band_expected_size = meta.ll_width * meta.ll_height;
+                2'd1: band_expected_size = meta.lh_width * meta.lh_height;
+                2'd2: band_expected_size = meta.hl_width * meta.hl_height;
+                default: band_expected_size = meta.hh_width * meta.hh_height;
+            endcase
         end
     endfunction
 
@@ -217,6 +246,9 @@ module tb_dwt_2d_97_vectors;
         int out_idx;
         int total_count;
         int timeout;
+        int band_counts [4];
+        int expected_idx;
+        int expected_size;
         begin
             $display("[CASE] %s width=%0d height=%0d", case_base, meta.width, meta.height);
             apply_reset();
@@ -225,6 +257,9 @@ module tb_dwt_2d_97_vectors;
             out_idx = 0;
             total_count = meta.width * meta.height;
             timeout = 0;
+            for (int band = 0; band < 4; band++) begin
+                band_counts[band] = 0;
+            end
 
             @(posedge clk);
             cfg_width <= meta.width[$bits(cfg_width)-1:0];
@@ -235,14 +270,43 @@ module tb_dwt_2d_97_vectors;
 
             in_valid <= 1'b1;
             in_data <= input_vec[0];
-            while (in_idx < total_count) begin
+            while (out_idx < total_count) begin
                 @(posedge clk);
                 timeout++;
-                if (timeout > 30000) begin
-                    $display("[FAIL] %s timeout waiting for in_ready", case_base);
+                if (timeout > 400000) begin
+                    $display("[FAIL] %s timeout waiting for streaming progress in=%0d out=%0d expected=%0d",
+                             case_base, in_idx, out_idx, total_count);
                     total_mismatches++;
                     disable drive_and_check_case;
                 end
+
+                if (out_valid) begin
+                    total_checked++;
+                    expected_size = band_expected_size(meta, out_band);
+                    expected_idx = band_expected_offset(meta, out_band) + band_counts[out_band];
+                    if (band_counts[out_band] >= expected_size) begin
+                        if (mismatch_prints < 32) begin
+                            $display("[FAIL] %s sample=%0d actual=(band=%0d,data=%0d) exceeds expected band count %0d",
+                                     case_base, out_idx, out_band, out_data, expected_size);
+                            mismatch_prints++;
+                        end
+                        total_mismatches++;
+                    end else if (out_data !== expected_vec[expected_idx] ||
+                                 out_band !== expected_band[expected_idx]) begin
+                        if (mismatch_prints < 32) begin
+                            $display("[FAIL] %s sample=%0d band_sample=%0d actual=(band=%0d,data=%0d) expected=(band=%0d,data=%0d)",
+                                     case_base, out_idx, band_counts[out_band],
+                                     out_band, out_data, expected_band[expected_idx], expected_vec[expected_idx]);
+                            mismatch_prints++;
+                        end
+                        total_mismatches++;
+                    end
+                    if (band_counts[out_band] < expected_size) begin
+                        band_counts[out_band]++;
+                    end
+                    out_idx++;
+                end
+
                 if (in_ready) begin
                     in_idx++;
                     if (in_idx < total_count) begin
@@ -257,26 +321,17 @@ module tb_dwt_2d_97_vectors;
             in_valid <= 1'b0;
             in_data <= '0;
 
-            timeout = 0;
-            while (out_idx < total_count) begin
-                @(posedge clk);
-                timeout++;
-                if (timeout > 300000) begin
-                    $display("[FAIL] %s timeout waiting for output", case_base);
+            if (in_idx != total_count) begin
+                $display("[FAIL] %s accepted input count=%0d expected=%0d", case_base, in_idx, total_count);
+                total_mismatches++;
+            end
+
+            for (int band = 0; band < 4; band++) begin
+                expected_size = band_expected_size(meta, band);
+                if (band_counts[band] != expected_size) begin
+                    $display("[FAIL] %s band=%0d count=%0d expected=%0d",
+                             case_base, band, band_counts[band], expected_size);
                     total_mismatches++;
-                    disable drive_and_check_case;
-                end
-                if (out_valid) begin
-                    total_checked++;
-                    if (out_data !== expected_vec[out_idx] || out_band !== expected_band[out_idx]) begin
-                        if (mismatch_prints < 32) begin
-                            $display("[FAIL] %s sample=%0d actual=(band=%0d,data=%0d) expected=(band=%0d,data=%0d)",
-                                     case_base, out_idx, out_band, out_data, expected_band[out_idx], expected_vec[out_idx]);
-                            mismatch_prints++;
-                        end
-                        total_mismatches++;
-                    end
-                    out_idx++;
                 end
             end
 
